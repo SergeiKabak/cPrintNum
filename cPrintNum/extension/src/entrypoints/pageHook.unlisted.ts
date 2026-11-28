@@ -261,6 +261,9 @@ export default defineUnlistedScript({
       if (url.includes(POSTINGS_ENDPOINT) || url.includes(SESSIONS_ENDPOINT)) return null;
 
       const sessionId = currentSessionId();
+      // Не экран выдачи (приёмка, полки, список заказов) — не вмешиваемся.
+      if (!sessionId) return null;
+
       const allowed = giveoutCodes.get(sessionId);
       // Список ещё не загружен — не мешаем работать.
       if (!allowed || !allowed.size) return null;
@@ -280,12 +283,21 @@ export default defineUnlistedScript({
       );
     };
 
-    /** Текущая сессия выдачи: из query или из пути `/session(-new)/<id>`. */
+    /**
+     * Сессия выдачи — только если мы реально на экране выдачи Ozon
+     * (`/orders/session(-new)/<id>`). На приёмке, полках, списке заказов
+     * проверка ШК не должна вмешиваться: там свои сценарии сканирования.
+     */
     const currentSessionId = (): string => {
-      const fromQuery = urlSessionId(location.href);
-      if (fromQuery) return fromQuery;
-      const m = location.pathname.match(/\/session(?:-new)?\/(\d{3,})/);
-      return m?.[1] ?? "";
+      const m = location.pathname.match(/^\/orders\/session(?:-new)?\/(\d{3,})/);
+      if (m?.[1]) return m[1];
+      // Ozon иногда передаёт sessionId в query на том же экране выдачи —
+      // принимаем его только вместе с путём /orders/…
+      if (location.pathname.startsWith("/orders")) {
+        const fromQuery = urlSessionId(location.href);
+        if (fromQuery) return fromQuery;
+      }
+      return "";
     };
 
     /** `?sessionId=…` из URL ответа Postings. */

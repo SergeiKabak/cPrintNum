@@ -1223,6 +1223,9 @@ popup-панели (`Help`, `qrCommands`, `autoscript`, `SettingSection`, `hide/
 - список берётся из `Postings` (`pvzState === "ReadyToGiveout"`); в набор
   попадают `label`, `name`, `orderNumber`, `displayBarcode1` и `barcodes[]`;
   товары `InRoute` и прочие в список не входят;
+- проверка работает **только на экране выдачи**: путь `/orders/session(-new)/<id>`
+  (или `/orders…` с `sessionId` в query). На **приёмке**, полках и в списке
+  заказов она не вмешивается — там сканы уходят в Ozon как обычно;
 - под перехват попадают запросы, чей URL похож на сканирование
   (`/Resolver/`, `/barcode`, `/scan`, `order-condition/Session/search`);
 - если в теле/URL есть ШК и его нет в наборе — запрос **не уходит в Ozon**:
