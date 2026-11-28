@@ -152,7 +152,7 @@ export default defineContentScript({
       const display = debtor.name || clientNames.get(debtor.clientId) || "";
       const who = display ? `${display} (${debtor.clientId})` : debtor.clientId;
       showToast(`Не оплачено!\n${who}\nОтправление: ${code}`, "err", TOAST_MS);
-      console.warn(`[PrintNum:debt] должник ${who}, отправление ${code}`);
+      console.info(`[PrintNum:debt] должник ${who}, отправление ${code}`);
     };
 
     /**
@@ -196,7 +196,7 @@ export default defineContentScript({
           "err",
           0,
         );
-        console.warn(`[PrintNum:debt] должник ${who}, сессия ${input.sessionId || "—"}`);
+        console.info(`[PrintNum:debt] должник ${who}, сессия ${input.sessionId || "—"}`);
       }
     };
 
@@ -259,7 +259,7 @@ export default defineContentScript({
         const code = typeof data.payload?.code === "string" ? data.payload.code : "";
         if (!code) return;
         showToast(`ШК не найден на выдаче\nКод: ${code}\nЗапрос в Ozon не отправлен`, "warn", 0);
-        console.warn(`[PrintNum:scan] заблокирован запрос со ШК ${code}`);
+        console.info(`[PrintNum:scan] заблокирован запрос со ШК ${code}`);
         return;
       }
 

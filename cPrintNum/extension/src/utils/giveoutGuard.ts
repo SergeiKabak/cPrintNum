@@ -176,7 +176,11 @@ const apply = () => {
   }
 
   const found = candidates();
-  if (!found.length) {
+  // Кнопка выдачи есть только на странице сессии; на списке заказов её нет —
+  // это норма, а не повод ругаться.
+  const onSessionPage = /\/session(?:-new)?\/\d+/.test(location.pathname);
+
+  if (!found.length && onSessionPage) {
     emptyChecks += 1;
     // Кнопка ищется по тексту: иконка без подписи не находится. Сообщаем один
     // раз, чтобы это не осталось незамеченным (и не спамило каждые 700 мс).
@@ -273,7 +277,7 @@ export function applyGiveoutGuard(debtor: { clientId: string; name?: string } | 
   active = { clientId: debtor.clientId, name: debtor.name };
 
   if (changed) {
-    console.warn(
+    console.info(
       `[PrintNum:guard] выдача заблокирована: должник ${debtor.name || debtor.clientId}`,
     );
   }
