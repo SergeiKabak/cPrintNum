@@ -242,6 +242,13 @@ export default defineUnlistedScript({
     const giveoutCodes = new Map<string, Set<string>>();
 
     /**
+     * Блокировать ли запросы со ШК, которых нет на выдаче. По умолчанию ВЫКЛ:
+     * резолвер — это же путь печати этикеток, и блокировка ломала печать
+     * товаров не «на выдаче» (InRoute/хранение). Включается галкой в popup.
+     */
+    let scanGuardEnabled = false;
+
+    /**
      * Эндпоинты, несущие отсканированный ШК. Проверяем их до отправки:
      * если кода нет среди товаров «на выдаче» — запрос не уходит в Ozon.
      */
@@ -249,6 +256,7 @@ export default defineUnlistedScript({
 
     /** ШК из запроса, которого нет в списке «на выдаче» (или null — можно). */
     const blockedScanCode = (url: string, body?: string): string | null => {
+      if (!scanGuardEnabled) return null;
       if (!SCAN_URL_RE.test(url)) return null;
       if (url.includes(POSTINGS_ENDPOINT) || url.includes(SESSIONS_ENDPOINT)) return null;
 
@@ -419,6 +427,16 @@ export default defineUnlistedScript({
       // Тот же код отправления — для проверки по базе должников.
       if (placement.endpoint === "resolve") postOrder(placement.qr);
     };
+
+    // Настройка из popup (chrome.storage доступен только в isolated world).
+    window.addEventListener("message", (event: MessageEvent) => {
+      if (event.source !== window) return;
+      const data = event.data;
+      if (data?.source !== "PrintNum" || data.type !== "SETTINGS") return;
+      if (typeof data.payload?.scanGuard === "boolean") {
+        scanGuardEnabled = data.payload.scanGuard;
+      }
+    });
 
     // ---- XHR ----
     const xhrUrls = new WeakMap<XMLHttpRequest, string>();

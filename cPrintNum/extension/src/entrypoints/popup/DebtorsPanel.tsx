@@ -31,6 +31,8 @@ type WatchStats = { pairs: number; clients: number; at: number };
 
 /** Ключ настройки: блокировать кнопку «Выдать» у должника. */
 const BLOCK_KEY = "debtorBlockGiveout";
+/** Ключ настройки: блокировать запросы со ШК, которых нет на выдаче. */
+const SCAN_GUARD_KEY = "scanGuard";
 
 export default function DebtorsPanel() {
   const [list, setList] = useState<Debtor[]>([]);
@@ -41,6 +43,7 @@ export default function DebtorsPanel() {
   const [status, setStatus] = useState<Status>({ kind: "idle" });
   const [watch, setWatch] = useState<WatchStats | null>(null);
   const [blockGiveout, setBlockGiveout] = useState(true);
+  const [scanGuard, setScanGuard] = useState(false);
 
   const reload = () => {
     readDebtors().then(setList);
@@ -49,9 +52,10 @@ export default function DebtorsPanel() {
   useEffect(() => {
     reload();
 
-    chrome.storage.local.get(["debtorStats", BLOCK_KEY], (stored: any) => {
+    chrome.storage.local.get(["debtorStats", BLOCK_KEY, SCAN_GUARD_KEY], (stored: any) => {
       if (stored?.debtorStats) setWatch(stored.debtorStats as WatchStats);
       if (typeof stored?.[BLOCK_KEY] === "boolean") setBlockGiveout(stored[BLOCK_KEY]);
+      setScanGuard(stored?.[SCAN_GUARD_KEY] === true);
     });
 
     const onChanged = (changes: any, area: string) => {
@@ -59,6 +63,7 @@ export default function DebtorsPanel() {
       if (changes?.[DEBTORS_KEY]) reload();
       if (changes?.debtorStats) setWatch(changes.debtorStats.newValue ?? null);
       if (changes?.[BLOCK_KEY]) setBlockGiveout(changes[BLOCK_KEY].newValue !== false);
+      if (changes?.[SCAN_GUARD_KEY]) setScanGuard(changes[SCAN_GUARD_KEY].newValue === true);
     };
 
     chrome.storage.onChanged.addListener(onChanged);
@@ -194,6 +199,20 @@ export default function DebtorsPanel() {
             </Button>
           )}
         </div>
+
+        <label className="flex items-center gap-2 text-[11px] leading-tight cursor-pointer select-none">
+          <input
+            type="checkbox"
+            className="h-3.5 w-3.5 accent-red-600"
+            checked={scanGuard}
+            onChange={(e) => {
+              const next = e.currentTarget.checked;
+              setScanGuard(next);
+              chrome.storage.local.set({ [SCAN_GUARD_KEY]: next });
+            }}
+          />
+          <span>Блокировать ШК, которых нет на выдаче (может мешать печати этикеток)</span>
+        </label>
 
         <label className="flex items-center gap-2 text-[11px] leading-tight cursor-pointer select-none">
           <input

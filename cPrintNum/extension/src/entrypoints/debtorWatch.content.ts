@@ -21,6 +21,8 @@ import { showToast } from "@/utils/toast";
 const MAX_ENTRIES = 3000;
 const STATS_KEY = "debtorStats";
 const BLOCK_KEY = "debtorBlockGiveout";
+/** Блокировать запросы со ШК, которых нет на выдаче (по умолчанию выкл). */
+const SCAN_GUARD_KEY = "scanGuard";
 const TOAST_MS = 8000;
 
 export default defineContentScript({
@@ -51,14 +53,30 @@ export default defineContentScript({
 
     loadDebtors();
 
+    /** Сообщает pageHook текущие настройки (у него нет доступа к chrome.storage). */
+    const pushSettings = () => {
+      chrome.storage.local.get([SCAN_GUARD_KEY], (stored: any) => {
+        window.postMessage(
+          {
+            source: "PrintNum",
+            type: "SETTINGS",
+            payload: { scanGuard: stored?.[SCAN_GUARD_KEY] === true },
+          },
+          location.origin,
+        );
+      });
+    };
+
     chrome.storage.local.get([BLOCK_KEY], (stored: any) => {
       if (typeof stored?.[BLOCK_KEY] === "boolean") blockGiveout = stored[BLOCK_KEY];
       else blockGiveout = true;
+      pushSettings();
     });
 
     const onStorageChanged = (changes: any, area: string) => {
       if (area !== "local") return;
       if (changes?.debtors) loadDebtors();
+      if (changes?.[SCAN_GUARD_KEY]) pushSettings();
       if (changes?.[BLOCK_KEY] && typeof changes[BLOCK_KEY].newValue === "boolean") {
         blockGiveout = changes[BLOCK_KEY].newValue;
         if (!blockGiveout) {
