@@ -227,6 +227,11 @@ export default defineContentScript({
       const data = event.data;
       if (!data || data.source !== "PrintNum") return;
 
+      if (data.type === "SETTINGS_REQUEST") {
+        pushSettings();
+        return;
+      }
+
       if (data.type === "SESSIONS") {
         const pairs = Array.isArray(data.payload?.orders) ? data.payload.orders : [];
         const clients = Array.isArray(data.payload?.clients) ? data.payload.clients : [];

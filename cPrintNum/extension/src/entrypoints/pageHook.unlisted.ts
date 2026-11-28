@@ -438,6 +438,10 @@ export default defineUnlistedScript({
       }
     });
 
+    // Content script стартует раньше нас и мог отправить SETTINGS до инъекции —
+    // поэтому просим настройки ещё раз (он ответит SETTINGS).
+    window.postMessage({ source: "PrintNum", type: "SETTINGS_REQUEST" }, location.origin);
+
     // ---- XHR ----
     const xhrUrls = new WeakMap<XMLHttpRequest, string>();
     const xhrBodies = new WeakMap<XMLHttpRequest, string>();
