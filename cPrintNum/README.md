@@ -321,6 +321,7 @@ PrintNum-<версия>-windows.zip
 | Ключ | Тип | Дефолт в коде | Смысл |
 |---|---|---|---|
 | `printer` | string | `""` | имя принтера Windows; пусто → печать невозможна (503 `no printer`) |
+| `previewDir` | string | `""` | папка для BMP вместо печати; недоступный путь → `500 preview failed` (до 2.2.7 отвечало `200 OK` молча) |
 | `paper` | string | `"43*25"` | размер этикетки в мм, формат `Ш*В` |
 | `idNum` | bool | `false` | показывать «хвост» после дефиса (`163-1` → мелкое `-1`) |
 | `endLine` | bool | `false` | `true` — подчёркивание; `false` — точка в конце |
@@ -400,7 +401,7 @@ Access-Control-Allow-Headers: Content-Type
 | GET | `/config` | — | `200` полный конфиг + `"features":["shelf-dash","qr-number"]` | — |
 | GET | `/service` | — | `200` `{"installed": true\|false}` | — |
 | POST | `/config` | частичный JSON-объект | `200` полный конфиг + `features` | `400` `{"error": "ожидается JSON-объект"}` |
-| POST | `/print-number` | `{"text":"163-1", "qr":"ii19382868529"}` (`qr` необязателен) | `200` `OK` (text/plain) | `400` `no text` / `not a cell number` / `empty` / `cell digits 1..4` / `non-ascii qr`; `503` `stopped` / `no printer` / `printer offline`; `500` `print failed` |
+| POST | `/print-number` | `{"text":"163-1", "qr":"ii19382868529"}` (`qr` необязателен) | `200` `OK` (text/plain) | `400` `no text` / `not a cell number` / `empty` / `cell digits 1..4` / `non-ascii qr`; `503` `stopped` / `no printer` / `printer offline`; `500` `print failed` / `preview failed` |
 | POST | `/print-barcode` | `{"text":"ii19382868529"}` | `200` `OK` | `400` `no text` / `non-ascii`; `503` как выше; `500` `print failed` |
 | POST | `/service/install` | `{}` (тело не читается) | `200` `{"ok": true, "path": "..."}` | `500` `{"error":"ошибка установки"}` |
 | POST | `/service/uninstall` | `{}` | `200` `{"ok": true}` | `500` `{"error":"ошибка удаления"}` |
