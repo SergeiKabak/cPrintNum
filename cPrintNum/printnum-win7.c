@@ -291,12 +291,56 @@ static const wchar_t *json_key(const wchar_t *json, const wchar_t *key) {
     return p;
 }
 
+// Значение строкового ключа с раскрытием JSON-экранирования.
+// Без этого previewDir ломался: клиент присылает "Z:\\tmp\\pn-prev",
+// а мы сохраняли оба слэша, и при каждом сохранении их становилось вдвое больше.
 static BOOL json_str(const wchar_t *json, const wchar_t *key, wchar_t *out, int cap) {
     const wchar_t *p = json_key(json, key);
     if (!p || *p != L'"') return FALSE;
     p++;
+
     int i = 0;
-    while (*p && *p != L'"' && i < cap - 1) out[i++] = *p++;
+    while (*p && i < cap - 1) {
+        wchar_t c = *p;
+
+        if (c == L'"') break;
+
+        if (c != L'\\') { out[i++] = c; p++; continue; }
+
+        wchar_t e = p[1];
+        if (!e) break;
+
+        switch (e) {
+            case L'\\': c = L'\\'; p += 2; break;
+            case L'"':  c = L'"';  p += 2; break;
+            case L'/':  c = L'/';  p += 2; break;
+            case L'n':  c = L'\n'; p += 2; break;
+            case L't':  c = L'\t'; p += 2; break;
+            case L'r':  c = L'\r'; p += 2; break;
+            case L'b':  c = L'\b'; p += 2; break;
+            case L'f':  c = L'\f'; p += 2; break;
+            case L'u': {
+                unsigned v = 0;
+                BOOL ok = TRUE;
+                for (int k = 0; k < 4; k++) {
+                    wchar_t h = p[2 + k];
+                    unsigned d;
+                    if (h >= L'0' && h <= L'9')      d = (unsigned)(h - L'0');
+                    else if (h >= L'a' && h <= L'f') d = (unsigned)(h - L'a' + 10);
+                    else if (h >= L'A' && h <= L'F') d = (unsigned)(h - L'A' + 10);
+                    else { ok = FALSE; break; }
+                    v = v * 16 + d;
+                }
+                if (ok) { c = (wchar_t)v; p += 6; }
+                else    { c = e;          p += 2; }
+                break;
+            }
+            default: c = e; p += 2; break;
+        }
+
+        out[i++] = c;
+    }
+
     out[i] = 0;
     return TRUE;
 }
