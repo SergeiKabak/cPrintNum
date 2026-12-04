@@ -1526,7 +1526,9 @@ static BOOL demo_save_surface(const wchar_t *path, int w, int h);
 // кодом в BMP: label_<текст>_<тики>.bmp. Удобно тестировать всю цепочку
 // «Ozon → расширение → HTTP → файл» без бумаги.
 // ============================================================
-static BOOL preview_label(const Config *c, const wchar_t *text,
+// Возврат: 1 — превью сохранено, 0 — превью не настроено (печатать как обычно),
+//          -1 — превью настроено, но файл записать не удалось (неверный путь и т.п.).
+static int preview_label(const Config *c, const wchar_t *text,
                           const wchar_t *qr, BOOL qr_label) {
     if (!c->preview_dir[0]) return FALSE;
 
@@ -1586,7 +1588,7 @@ static BOOL preview_label(const Config *c, const wchar_t *text,
     scpy(m, MAX_PATH + 96, ok ? L"ПРЕВЬЮ сохранено: " : L"ОШИБКА превью: ");
     scat(m, MAX_PATH + 96, path);
     log_line(m);
-    return TRUE;   // запрос обработан, реальной печати не было
+    return ok ? 1 : -1;
 }
 
 // Печать текстовой этикетки.
@@ -2002,9 +2004,10 @@ static void handle_request(SOCKET s, Request *r) {
             if (!g_cfg.running) { send_text(s, 503, "stopped"); return; }
 
             // Превью-режим: рендер в BMP вместо печати (принтер не нужен).
-            if (preview_label(&g_cfg, clean, qr_text, FALSE)) {
-                send_text(s, 200, "OK");
-                return;
+            {
+                int pv = preview_label(&g_cfg, clean, qr_text, FALSE);
+                if (pv == 1) { send_text(s, 200, "OK"); return; }
+                if (pv < 0) { send_text(s, 500, "preview failed"); return; }
             }
 
             // RAW (ESC/POS): размер бумаги и статус спулера не нужны.
@@ -2054,9 +2057,10 @@ static void handle_request(SOCKET s, Request *r) {
 
             if (!g_cfg.running) { send_text(s, 503, "stopped"); return; }
 
-            if (preview_label(&g_cfg, text, NULL, TRUE)) {
-                send_text(s, 200, "OK");
-                return;
+            {
+                int pv = preview_label(&g_cfg, text, NULL, TRUE);
+                if (pv == 1) { send_text(s, 200, "OK"); return; }
+                if (pv < 0) { send_text(s, 500, "preview failed"); return; }
             }
 
             if (seq(g_cfg.printer_mode, L"escpos")) {
