@@ -23,6 +23,9 @@ import {
   type AutoPrintSettings,
 } from "@/utils/autoPrintSettings";
 
+/** «Перехват засыла»: блокировать приёмку чужих отправлений + QR на приёмке. */
+const FOREIGN_GUARD_KEY = "foreignGuard";
+
 const MODES: { value: AutoPrintMode; label: string; hint: string }[] = [
   {
     value: "xhr",
@@ -48,6 +51,7 @@ export default function AutoPrintPanel() {
     DEFAULT_AUTO_PRINT,
   );
   const settings = normalizeAutoPrint(stored);
+  const [foreignGuard, setForeignGuard] = useStorageValue<boolean>(FOREIGN_GUARD_KEY, true);
 
   const [lastEvent, setLastEvent] = useState<AutoPrintEvent | null>(null);
   const [shelfSupported, setShelfSupported] = useState<boolean | null>(null);
@@ -140,6 +144,20 @@ export default function AutoPrintPanel() {
             checked={settings.resolve}
             onChange={(checked) => patch({ resolve: checked })}
           />
+        </div>
+
+        {/* Перехват засыла */}
+        <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-muted/20 p-3">
+          <CheckboxRow
+            label="Перехват засыла"
+            checked={foreignGuard !== false}
+            onChange={(checked) => setForeignGuard(checked)}
+          />
+          <span className="text-[10px] leading-snug text-muted-foreground">
+            Перед приёмкой проверяем, для какого ПВЗ отправление: чужое — блокируем и показываем
+            название. Заодно даёт QR (номер отправления) на этикетке приёмки. Выключено — печатаем
+            только ячейку из ReceiveByScan, без QR.
+          </span>
         </div>
 
         {/* Дедупликация */}

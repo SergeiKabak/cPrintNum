@@ -258,11 +258,22 @@ export default defineUnlistedScript({
     let pvzName = "";
     /** Последний увиденный Bearer-токен: свои запросы к API делаем с ним. */
     let authToken = "";
+    /** Тело последнего select-v2 (нужно, чтобы самим обновить токен при 401). */
+    let selectBody = "";
+
+    /**
+     * `ШК → номер отправления` (entity.name из Entity/Find). Нужен для QR на
+     * приёмке: в ответе ReceiveByScan `label` не приходит, а в Entity/Find —
+     * приходит (`0116886705-0527-2`).
+     */
+    const scanNames = new Map<string, string>();
 
     const RECEIVE_BY_SCAN = "/p-api/inbound/ReceiveByScan";
     const STORES_CURRENT = "/api2/stores/current";
     const ENTITY_FIND = "/p-api/article-tracking/Entity/Find";
     const ENTITY_FULL_INFO = "/api2/article-tracking/Entity/full-info";
+    /** POST /api2/stores/select-v2 — обновление Bearer-токена (в ответе `token`). */
+    const STORES_SELECT = "/api2/stores/select-v2";
     const FOREIGN_TIMEOUT_MS = 1500;
 
     /** Запоминает Authorization из исходящих запросов приложения. */
@@ -313,6 +324,26 @@ export default defineUnlistedScript({
       if (!foreignGuardEnabled || !pvzName || !authToken || !barcode) return null;
       if (!/^ii\d{9,14}$/.test(barcode) && !/^\d/.test(barcode)) return null;
 
+      /** Обновляет токен через select-v2 (если знаем тело запроса). */
+      const refreshAuth = async (): Promise<boolean> => {
+        if (!selectBody) return false;
+        try {
+          const r = await fetch(STORES_SELECT, {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: selectBody,
+          });
+          if (!r.ok) return false;
+          const data = (await r.json()) as { token?: string };
+          if (!data?.token) return false;
+          authToken = `Bearer ${data.token}`;
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
       const work = async (): Promise<string | null> => {
         const findRes = await fetch(ENTITY_FIND, {
           method: "POST",
@@ -324,15 +355,24 @@ export default defineUnlistedScript({
             isManualInput: false,
           }),
         });
+        if (findRes.status === 401 && (await refreshAuth())) return work();
         if (!findRes.ok) return null;
-        const found = (await findRes.json()) as { entity?: { id?: string } };
+        const found = (await findRes.json()) as { entity?: { id?: string; name?: string } };
         const id = found?.entity?.id;
         if (!id) return null;
+
+        // Номер отправления — источник QR для приёмки.
+        const name = found?.entity?.name;
+        if (typeof name === "string" && name.trim()) {
+          if (scanNames.size > 100) scanNames.clear();
+          scanNames.set(barcode, name.trim());
+        }
 
         const infoRes = await fetch(
           `${ENTITY_FULL_INFO}?entityId=${encodeURIComponent(id)}&entityType=Article`,
           { headers: { Authorization: authToken }, credentials: "include" },
         );
+        if (infoRes.status === 401 && (await refreshAuth())) return work();
         if (!infoRes.ok) return null;
         const info = (await infoRes.json()) as { article?: { destinationPlaceName?: string } };
         const dest = info?.article?.destinationPlaceName;
@@ -488,9 +528,17 @@ export default defineUnlistedScript({
       url.includes(POSTINGS_ENDPOINT) ||
       url.includes(SEARCH_ENDPOINT) ||
       url.includes(STORES_CURRENT) ||
+      url.includes(STORES_SELECT) ||
       isGiveoutUrl(url);
 
     const handle = (url: string, data: unknown, body?: string, rawText?: string) => {
+      // select-v2 обновляет Bearer-токен — забираем его из ответа.
+      if (url.includes(STORES_SELECT)) {
+        const token = (data as { token?: unknown })?.token;
+        if (typeof token === "string" && token) authToken = `Bearer ${token}`;
+        return;
+      }
+
       // Название ПВЗ нужно стражу «чужое отправление».
       if (url.includes(STORES_CURRENT)) {
         const name = (data as { store?: { name?: unknown } })?.store?.name;
@@ -552,6 +600,14 @@ export default defineUnlistedScript({
 
       const placement = parsePlacement(url, data, "xhr");
       if (!placement) return;
+
+      // Приёмка: QR берём из Entity/Find (ReceiveByScan label не отдаёт).
+      // При выключенном «Перехвате засыла» печатаем только ячейку, без QR.
+      if (placement.endpoint === "receiveByScan") {
+        const scanned = receiveBarcode(body);
+        const known = scanned ? scanNames.get(scanned) : undefined;
+        placement.qr = foreignGuardEnabled && known ? known : undefined;
+      }
 
       if (!placement.qr && body) {
         const fromRequest = barcodeFromBody(body);
@@ -652,6 +708,7 @@ export default defineUnlistedScript({
 
       // Чужое отправление: проверяем destinationPlaceName ДО отправки.
       const xurl = xhrUrls.get(this) || "";
+      if (xurl.includes(STORES_SELECT) && body) selectBody = body;
       if (xurl.includes(RECEIVE_BY_SCAN)) {
         const self = this as any;
         foreignDestination(receiveBarcode(body))
@@ -679,6 +736,7 @@ export default defineUnlistedScript({
         const url = requestUrl(args[0]);
         const body = bodyText(args[1]?.body);
         rememberAuth(args[1]?.headers);
+        if (url.includes(STORES_SELECT) && body) selectBody = body;
 
         if (url.includes(RECEIVE_BY_SCAN)) {
           return foreignDestination(receiveBarcode(body)).then((dest) => {

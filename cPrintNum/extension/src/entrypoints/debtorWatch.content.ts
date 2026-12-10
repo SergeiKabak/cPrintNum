@@ -23,7 +23,7 @@ const STATS_KEY = "debtorStats";
 const BLOCK_KEY = "debtorBlockGiveout";
 /** Блокировать запросы со ШК, которых нет на выдаче (по умолчанию выкл). */
 const SCAN_GUARD_KEY = "scanGuard";
-/** Блокировать приёмку отправлений, предназначенных другому ПВЗ (по умолчанию вкл). */
+/** «Перехват засыла»: блокировать приёмку чужих и печатать QR на приёмке. */
 const FOREIGN_GUARD_KEY = "foreignGuard";
 const TOAST_MS = 8000;
 
@@ -41,7 +41,7 @@ export default defineContentScript({
     let debtors: Debtor[] = [];
     /** Блокировать ли кнопку «Выдать», когда клиент сессии в долгу. */
     let blockGiveout = true;
-    /** Страж чужих отправлений (приёмка): включён по умолчанию. */
+    /** «Перехват засыла» (приёмка): включён по умолчанию. */
     let foreignGuard = true;
     /** Сессия, по которой уже показали предупреждение (чтобы не спамить). */
     let warnedSession = "";
@@ -266,7 +266,7 @@ export default defineContentScript({
       if (data.type === "FOREIGN_OK") {
         // Проверка пройдена — снимаем плашку предыдущего заблокированного скана.
         const el = document.getElementById("__printnum_toast");
-        if (el?.textContent?.includes("Приёмка заблокирована")) removeToast();
+        if (el?.textContent?.includes("Перехват засыла")) removeToast();
         return;
       }
 
@@ -275,13 +275,13 @@ export default defineContentScript({
           typeof data.payload?.destination === "string" ? data.payload.destination : "другой ПВЗ";
         const own = typeof data.payload?.pvz === "string" ? data.payload.pvz : "";
         showToast(
-          `Приёмка заблокирована\nОтправление предназначено для: ${destination}` +
+          `Перехват засыла\nОтправление предназначено для: ${destination}` +
             (own ? `\nВаш ПВЗ: ${own}` : "") +
             `\nЗапрос в Ozon не отправлен`,
           "err",
           0,
         );
-        console.info(`[PrintNum:foreign] заблокирована приёмка: назначение ${destination}`);
+        console.info(`[PrintNum:foreign] перехват засыла: назначение ${destination}`);
         return;
       }
 
