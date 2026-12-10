@@ -24,6 +24,8 @@ import { CELL_CODE_RE, LABEL_BARCODE_RE, QR_PAYLOAD_RE } from "@/utils/constants
 export const OZON_ENDPOINTS = {
   transferByBarcode: "/MicroFFTransferApi/TransferByBarcodeArticle",
   transferPacking: "/MicroFFTransferApi/TransferPackingArticle",
+  // Приёмка по скану: отдаёт ячейку в article.articles[].article.position.address.
+  receiveByScan: "/p-api/inbound/ReceiveByScan",
   // Резолвер приёмки: отдаёт И адрес ячейки, И штрихкод товара.
   resolve: "/p-api/inbound/Resolver/GetResolveEntity",
 } as const;
@@ -162,6 +164,7 @@ export function isInterestingUrl(url: string): boolean {
   return (
     url.includes(OZON_ENDPOINTS.transferByBarcode) ||
     url.includes(OZON_ENDPOINTS.transferPacking) ||
+    url.includes(OZON_ENDPOINTS.receiveByScan) ||
     url.includes(OZON_ENDPOINTS.resolve)
   );
 }
@@ -282,6 +285,31 @@ export function parsePlacement(
       raw,
       qr: code || undefined,
     });
+  }
+
+  if (url.includes(OZON_ENDPOINTS.receiveByScan)) {
+    // {"article":{"articles":[{"article":{"label":"…","position":{"address":"1-2"}}}]}}
+    const list = (data as any)?.article?.articles;
+    if (!Array.isArray(list)) return null;
+
+    for (const item of list) {
+      const inner = item?.article ?? {};
+      const pos = inner.position ?? {};
+      const text = typeof pos.address === "string" ? pos.address.trim() : "";
+      if (!text || !CELL_CODE_RE.test(text)) continue;
+
+      const code = pickQrCode(inner) ?? findBarcode(data) ?? undefined;
+      return normalizePlacement({
+        text,
+        kind: "cell",
+        endpoint: "receiveByScan",
+        origin,
+        dedupe: "consecutive",
+        raw: text,
+        qr: code,
+      });
+    }
+    return null;
   }
 
   if (url.includes(OZON_ENDPOINTS.transferPacking)) {

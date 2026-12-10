@@ -2,7 +2,7 @@
   "name": "printnum",
   "description": "manifest.json description",
   "private": true,
-  "version": "2.2.8",
+  "version": "2.2.9",
   "type": "module",
   "scripts": {
     "dev": "wxt",

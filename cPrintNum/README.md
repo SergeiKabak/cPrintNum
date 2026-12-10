@@ -867,6 +867,15 @@ const API_BASE = `http://127.0.0.1:${PORT}`;
 
 ## Откуда берётся QR товара
 
+Источники ячейки (все дают `article.address`-подобное поле):
+
+| Эндпоинт | Где лежит ячейка | QR |
+|---|---|---|
+| `/p-api/inbound/Resolver/GetResolveEntity` | `article.address` | `article.label` → `article.barcode` |
+| `/p-api/inbound/ReceiveByScan` (приёмка по скану) | `article.articles[].article.position.address` | `label`/`barcode` того же объекта |
+| `/p-api/wms-selector/MicroFFTransferApi/TransferByBarcodeArticle` | `transferSuccess.cell` (ячейка `382` **или** полка `Полка 88`) | `transferSuccess.barcode` (`scanit`/`name`) |
+| `/p-api/wms-selector/MicroFFTransferApi/TransferPackingArticle` | `success.cell` | `success.barcode` |
+
 Основной источник — **`/p-api/inbound/Resolver/GetResolveEntity`**: в его
 ответе есть и адрес ячейки (`article.address`), и код товара
 (`article.label` — номер отправления, `article.barcode` — ШК/КИЗ).
