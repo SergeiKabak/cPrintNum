@@ -33,6 +33,8 @@ type WatchStats = { pairs: number; clients: number; at: number };
 const BLOCK_KEY = "debtorBlockGiveout";
 /** Ключ настройки: блокировать запросы со ШК, которых нет на выдаче. */
 const SCAN_GUARD_KEY = "scanGuard";
+/** Ключ настройки: блокировать приёмку чужих отправлений (по умолчанию вкл). */
+const FOREIGN_GUARD_KEY = "foreignGuard";
 
 export default function DebtorsPanel() {
   const [list, setList] = useState<Debtor[]>([]);
@@ -44,6 +46,7 @@ export default function DebtorsPanel() {
   const [watch, setWatch] = useState<WatchStats | null>(null);
   const [blockGiveout, setBlockGiveout] = useState(true);
   const [scanGuard, setScanGuard] = useState(false);
+  const [foreignGuard, setForeignGuard] = useState(true);
 
   const reload = () => {
     readDebtors().then(setList);
@@ -52,11 +55,15 @@ export default function DebtorsPanel() {
   useEffect(() => {
     reload();
 
-    chrome.storage.local.get(["debtorStats", BLOCK_KEY, SCAN_GUARD_KEY], (stored: any) => {
-      if (stored?.debtorStats) setWatch(stored.debtorStats as WatchStats);
-      if (typeof stored?.[BLOCK_KEY] === "boolean") setBlockGiveout(stored[BLOCK_KEY]);
-      setScanGuard(stored?.[SCAN_GUARD_KEY] === true);
-    });
+    chrome.storage.local.get(
+      ["debtorStats", BLOCK_KEY, SCAN_GUARD_KEY, FOREIGN_GUARD_KEY],
+      (stored: any) => {
+        if (stored?.debtorStats) setWatch(stored.debtorStats as WatchStats);
+        if (typeof stored?.[BLOCK_KEY] === "boolean") setBlockGiveout(stored[BLOCK_KEY]);
+        setScanGuard(stored?.[SCAN_GUARD_KEY] === true);
+        setForeignGuard(stored?.[FOREIGN_GUARD_KEY] !== false);
+      },
+    );
 
     const onChanged = (changes: any, area: string) => {
       if (area !== "local") return;
@@ -64,6 +71,8 @@ export default function DebtorsPanel() {
       if (changes?.debtorStats) setWatch(changes.debtorStats.newValue ?? null);
       if (changes?.[BLOCK_KEY]) setBlockGiveout(changes[BLOCK_KEY].newValue !== false);
       if (changes?.[SCAN_GUARD_KEY]) setScanGuard(changes[SCAN_GUARD_KEY].newValue === true);
+      if (changes?.[FOREIGN_GUARD_KEY])
+        setForeignGuard(changes[FOREIGN_GUARD_KEY].newValue !== false);
     };
 
     chrome.storage.onChanged.addListener(onChanged);
@@ -199,6 +208,20 @@ export default function DebtorsPanel() {
             </Button>
           )}
         </div>
+
+        <label className="flex items-center gap-2 text-[11px] leading-tight cursor-pointer select-none">
+          <input
+            type="checkbox"
+            className="h-3.5 w-3.5 accent-red-600"
+            checked={foreignGuard}
+            onChange={(e) => {
+              const next = e.currentTarget.checked;
+              setForeignGuard(next);
+              chrome.storage.local.set({ [FOREIGN_GUARD_KEY]: next });
+            }}
+          />
+          <span>Блокировать приёмку отправлений, адресованных другому ПВЗ</span>
+        </label>
 
         <label className="flex items-center gap-2 text-[11px] leading-tight cursor-pointer select-none">
           <input

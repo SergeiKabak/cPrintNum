@@ -249,6 +249,122 @@ export default defineUnlistedScript({
     let scanGuardEnabled = false;
 
     /**
+     * Блокировка приёмки чужих отправлений: перед `/p-api/inbound/ReceiveByScan`
+     * узнаём `destinationPlaceName` (Entity/Find → full-info) и сравниваем с
+     * названием текущего ПВЗ (`/api2/stores/current` → store.name).
+     */
+    let foreignGuardEnabled = true;
+    /** Название ПВЗ, напр. «МИНСК_89» (из stores/current). */
+    let pvzName = "";
+    /** Последний увиденный Bearer-токен: свои запросы к API делаем с ним. */
+    let authToken = "";
+
+    const RECEIVE_BY_SCAN = "/p-api/inbound/ReceiveByScan";
+    const STORES_CURRENT = "/api2/stores/current";
+    const ENTITY_FIND = "/p-api/article-tracking/Entity/Find";
+    const ENTITY_FULL_INFO = "/api2/article-tracking/Entity/full-info";
+    const FOREIGN_TIMEOUT_MS = 1500;
+
+    /** Запоминает Authorization из исходящих запросов приложения. */
+    const rememberAuth = (headers: unknown) => {
+      try {
+        if (!headers) return;
+        if (headers instanceof Headers) {
+          const v = headers.get("Authorization");
+          if (v) authToken = v;
+          return;
+        }
+        if (Array.isArray(headers)) {
+          for (const pair of headers) {
+            if (Array.isArray(pair) && String(pair[0]).toLowerCase() === "authorization") {
+              authToken = String(pair[1]);
+            }
+          }
+          return;
+        }
+        const rec = headers as Record<string, unknown>;
+        for (const key in rec) {
+          if (key.toLowerCase() === "authorization" && typeof rec[key] === "string") {
+            authToken = rec[key] as string;
+          }
+        }
+      } catch {
+        // заголовки могут быть любого вида — молча пропускаем
+      }
+    };
+
+    /** Штрихкод из тела запроса ReceiveByScan. */
+    const receiveBarcode = (body?: string): string => {
+      if (!body) return "";
+      try {
+        const parsed = JSON.parse(body) as { barcode?: unknown };
+        return typeof parsed?.barcode === "string" ? parsed.barcode : "";
+      } catch {
+        return "";
+      }
+    };
+
+    /**
+     * Проверяет, для этого ли ПВЗ отправление. Возвращает название чужого ПВЗ,
+     * если отправление чужое, иначе null. Любая ошибка/таймаут → null (fail-open),
+     * приёмка не должна вставать из-за нас.
+     */
+    const foreignDestination = async (barcode: string): Promise<string | null> => {
+      if (!foreignGuardEnabled || !pvzName || !authToken || !barcode) return null;
+      if (!/^ii\d{9,14}$/.test(barcode) && !/^\d/.test(barcode)) return null;
+
+      const work = async (): Promise<string | null> => {
+        const findRes = await fetch(ENTITY_FIND, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json", Authorization: authToken },
+          body: JSON.stringify({
+            name: barcode,
+            entityType: "GRPC_ENTITY_TYPE_ARTICLE",
+            isManualInput: false,
+          }),
+        });
+        if (!findRes.ok) return null;
+        const found = (await findRes.json()) as { entity?: { id?: string } };
+        const id = found?.entity?.id;
+        if (!id) return null;
+
+        const infoRes = await fetch(
+          `${ENTITY_FULL_INFO}?entityId=${encodeURIComponent(id)}&entityType=Article`,
+          { headers: { Authorization: authToken }, credentials: "include" },
+        );
+        if (!infoRes.ok) return null;
+        const info = (await infoRes.json()) as { article?: { destinationPlaceName?: string } };
+        const dest = info?.article?.destinationPlaceName;
+        if (!dest) return null;
+
+        return dest === pvzName ? null : dest;
+      };
+
+      try {
+        return await Promise.race([
+          work(),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), FOREIGN_TIMEOUT_MS)),
+        ]);
+      } catch {
+        return null;
+      }
+    };
+
+    /** Сообщает content script, что проверка пройдена (снять старую плашку). */
+    const postForeignOk = () => {
+      window.postMessage({ source: "PrintNum", type: "FOREIGN_OK" }, location.origin);
+    };
+
+    /** Сообщает content script, что приёмка чужого отправления заблокирована. */
+    const postForeignBlocked = (destination: string) => {
+      window.postMessage(
+        { source: "PrintNum", type: "FOREIGN_BLOCKED", payload: { destination, pvz: pvzName } },
+        location.origin,
+      );
+    };
+
+    /**
      * Эндпоинты, несущие отсканированный ШК. Проверяем их до отправки:
      * если кода нет среди товаров «на выдаче» — запрос не уходит в Ozon.
      */
@@ -371,9 +487,17 @@ export default defineUnlistedScript({
       url.includes(SESSIONS_ENDPOINT) ||
       url.includes(POSTINGS_ENDPOINT) ||
       url.includes(SEARCH_ENDPOINT) ||
+      url.includes(STORES_CURRENT) ||
       isGiveoutUrl(url);
 
     const handle = (url: string, data: unknown, body?: string, rawText?: string) => {
+      // Название ПВЗ нужно стражу «чужое отправление».
+      if (url.includes(STORES_CURRENT)) {
+        const name = (data as { store?: { name?: unknown } })?.store?.name;
+        if (typeof name === "string" && name.trim()) pvzName = name.trim();
+        return;
+      }
+
       // Код выдачи (clientId*NNNN): клиент известен сразу — до кнопки «Выдать».
       if (url.includes(SEARCH_ENDPOINT)) {
         const hit = extractSearchHit(data) ?? {};
@@ -448,6 +572,9 @@ export default defineUnlistedScript({
       if (typeof data.payload?.scanGuard === "boolean") {
         scanGuardEnabled = data.payload.scanGuard;
       }
+      if (typeof data.payload?.foreignGuard === "boolean") {
+        foreignGuardEnabled = data.payload.foreignGuard;
+      }
     });
 
     // Content script стартует раньше нас и мог отправить SETTINGS до инъекции —
@@ -471,6 +598,20 @@ export default defineUnlistedScript({
         // ignore
       }
       return (originalOpen as any).apply(this, [method, url, ...rest]);
+    };
+
+    const originalSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+    (XMLHttpRequest.prototype as any).setRequestHeader = function (
+      this: XMLHttpRequest,
+      name: string,
+      value: string,
+    ) {
+      try {
+        if (String(name).toLowerCase() === "authorization") authToken = String(value);
+      } catch {
+        // ignore
+      }
+      return (originalSetHeader as any).apply(this, [name, value]);
     };
 
     const originalSend = XMLHttpRequest.prototype.send;
@@ -509,6 +650,25 @@ export default defineUnlistedScript({
         }
       });
 
+      // Чужое отправление: проверяем destinationPlaceName ДО отправки.
+      const xurl = xhrUrls.get(this) || "";
+      if (xurl.includes(RECEIVE_BY_SCAN)) {
+        const self = this as any;
+        foreignDestination(receiveBarcode(body))
+          .then((dest) => {
+            if (dest) {
+              postForeignBlocked(dest);
+              self.dispatchEvent(new ProgressEvent("error"));
+              self.dispatchEvent(new ProgressEvent("loadend"));
+              return;
+            }
+            postForeignOk();
+            (originalSend as any).apply(self, args);
+          })
+          .catch(() => (originalSend as any).apply(self, args));
+        return;
+      }
+
       return (originalSend as any).apply(this, args);
     };
 
@@ -518,6 +678,21 @@ export default defineUnlistedScript({
       window.fetch = function (this: any, ...args: any[]) {
         const url = requestUrl(args[0]);
         const body = bodyText(args[1]?.body);
+        rememberAuth(args[1]?.headers);
+
+        if (url.includes(RECEIVE_BY_SCAN)) {
+          return foreignDestination(receiveBarcode(body)).then((dest) => {
+            if (dest) {
+              postForeignBlocked(dest);
+              return new Response(
+                JSON.stringify({ message: `Отправление предназначено для ${dest}` }),
+                { status: 409, headers: { "Content-Type": "application/json" } },
+              );
+            }
+            postForeignOk();
+            return (originalFetch as any).apply(this, args);
+          });
+        }
 
         // Запрос со ШК, которого нет на выдаче, не уходит в Ozon.
         try {

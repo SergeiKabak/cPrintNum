@@ -16,13 +16,15 @@ declare const chrome: any;
 import { readDebtors, type Debtor } from "@/utils/debtors";
 import { applyGiveoutGuard } from "@/utils/giveoutGuard";
 import { codeMatches } from "@/utils/ozonSessions";
-import { showToast } from "@/utils/toast";
+import { removeToast, showToast } from "@/utils/toast";
 
 const MAX_ENTRIES = 3000;
 const STATS_KEY = "debtorStats";
 const BLOCK_KEY = "debtorBlockGiveout";
 /** Блокировать запросы со ШК, которых нет на выдаче (по умолчанию выкл). */
 const SCAN_GUARD_KEY = "scanGuard";
+/** Блокировать приёмку отправлений, предназначенных другому ПВЗ (по умолчанию вкл). */
+const FOREIGN_GUARD_KEY = "foreignGuard";
 const TOAST_MS = 8000;
 
 export default defineContentScript({
@@ -39,6 +41,8 @@ export default defineContentScript({
     let debtors: Debtor[] = [];
     /** Блокировать ли кнопку «Выдать», когда клиент сессии в долгу. */
     let blockGiveout = true;
+    /** Страж чужих отправлений (приёмка): включён по умолчанию. */
+    let foreignGuard = true;
     /** Сессия, по которой уже показали предупреждение (чтобы не спамить). */
     let warnedSession = "";
     /** Последний клиент-должник: нужен, чтобы вернуть блокировку после
@@ -55,12 +59,16 @@ export default defineContentScript({
 
     /** Сообщает pageHook текущие настройки (у него нет доступа к chrome.storage). */
     const pushSettings = () => {
-      chrome.storage.local.get([SCAN_GUARD_KEY], (stored: any) => {
+      chrome.storage.local.get([SCAN_GUARD_KEY, FOREIGN_GUARD_KEY], (stored: any) => {
+        foreignGuard = stored?.[FOREIGN_GUARD_KEY] !== false;
         window.postMessage(
           {
             source: "PrintNum",
             type: "SETTINGS",
-            payload: { scanGuard: stored?.[SCAN_GUARD_KEY] === true },
+            payload: {
+              scanGuard: stored?.[SCAN_GUARD_KEY] === true,
+              foreignGuard,
+            },
           },
           location.origin,
         );
@@ -76,7 +84,7 @@ export default defineContentScript({
     const onStorageChanged = (changes: any, area: string) => {
       if (area !== "local") return;
       if (changes?.debtors) loadDebtors();
-      if (changes?.[SCAN_GUARD_KEY]) pushSettings();
+      if (changes?.[SCAN_GUARD_KEY] || changes?.[FOREIGN_GUARD_KEY]) pushSettings();
       if (changes?.[BLOCK_KEY] && typeof changes[BLOCK_KEY].newValue === "boolean") {
         blockGiveout = changes[BLOCK_KEY].newValue;
         if (!blockGiveout) {
@@ -252,6 +260,28 @@ export default defineContentScript({
           sessionId: typeof payload.sessionId === "string" ? payload.sessionId : "",
           clientName: typeof payload.clientName === "string" ? payload.clientName : "",
         });
+        return;
+      }
+
+      if (data.type === "FOREIGN_OK") {
+        // Проверка пройдена — снимаем плашку предыдущего заблокированного скана.
+        const el = document.getElementById("__printnum_toast");
+        if (el?.textContent?.includes("Приёмка заблокирована")) removeToast();
+        return;
+      }
+
+      if (data.type === "FOREIGN_BLOCKED") {
+        const destination =
+          typeof data.payload?.destination === "string" ? data.payload.destination : "другой ПВЗ";
+        const own = typeof data.payload?.pvz === "string" ? data.payload.pvz : "";
+        showToast(
+          `Приёмка заблокирована\nОтправление предназначено для: ${destination}` +
+            (own ? `\nВаш ПВЗ: ${own}` : "") +
+            `\nЗапрос в Ozon не отправлен`,
+          "err",
+          0,
+        );
+        console.info(`[PrintNum:foreign] заблокирована приёмка: назначение ${destination}`);
         return;
       }
 

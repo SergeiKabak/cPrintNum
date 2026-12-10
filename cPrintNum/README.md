@@ -1272,6 +1272,27 @@ content script отвечает `SETTINGS { scanGuard }` на `SETTINGS_REQUEST`
 «Блокировать ШК, которых нет на выдаче (может мешать печати этикеток)».
 Настройка уходит в `pageHook` сообщением `SETTINGS { scanGuard }`.
 
+**Блокировка приёмки чужих отправлений (`foreignGuard`, по умолчанию ВКЛ).**
+Перед отправкой `/p-api/inbound/ReceiveByScan` расширение проверяет, для какого
+ПВЗ предназначено отправление:
+
+1. `POST /p-api/article-tracking/Entity/Find`
+   `{name: "<ШК>", entityType: "GRPC_ENTITY_TYPE_ARTICLE", isManualInput: false}`
+   → `entity.id` (для отправлений поле `entityType` в ответе — `PROTON_ENTITY_TYPE_ARTICLE`);
+2. `GET /api2/article-tracking/Entity/full-info?entityId=<id>&entityType=Article`
+   → `article.destinationPlaceName` (значение `entityType` — **`Article`**, не protobuf-имя);
+3. сравнение с `store.name` из `/api2/stores/current` («МИНСК_89»).
+
+Не совпало → `ReceiveByScan` **не отправляется**, показывается красная плашка
+«Приёмка заблокирована · Отправление предназначено для: <destinationPlaceName> ·
+Ваш ПВЗ: <свой>», этикетка не печатается. Совпало (или проверить не удалось) →
+запрос уходит как обычно, старая плашка снимается.
+
+Детали: Bearer-токен переиспользуется из исходящих запросов страницы
+(`Authorization`), имя ПВЗ кешируется из `stores/current`, проверка ограничена
+1500 мс и при любой ошибке пропускает запрос (fail-open) — приёмка не встаёт.
+Отключается галкой в popup → «Должники».
+
 **Диагностика.** Попап показывает строку
 `Из ответов Ozon: отправлений N, клиентов M` (ключ `debtorStats`, пишет
 `debtorWatch`). Если `отправлений 0` — Ozon ещё не отдал ни одной пары
