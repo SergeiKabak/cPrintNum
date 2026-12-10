@@ -131,6 +131,24 @@ function pickQrCode(obj: Record<string, unknown> | null | undefined): string | n
 }
 
 /**
+ * Ячейка/полка из `transferSuccess.cell` или `success.cell`.
+ *
+ * Ozon отдаёт там и «Полка 88» (тогда это полка `-88`), и обычный номер
+ * ячейки — `"382"` (перемещение/приёмка). Раньше второй вариант отбрасывался,
+ * и этикетка не печаталась.
+ */
+function cellOrShelf(raw: unknown): { text: string; kind: PlacementKind } | null {
+  if (typeof raw !== "string") return null;
+
+  const shelf = shelfToCode(raw);
+  if (shelf) return { text: shelf, kind: "shelf" };
+
+  const text = raw.trim();
+  if (!text || !CELL_CODE_RE.test(text)) return null;
+  return { text, kind: "cell" };
+}
+
+/**
  * ШК из ответа о полке: `label`, иначе `barcode` внутри указанного объекта.
  * Резолвер для ячеек отдаёт его же в `article.*`.
  */
@@ -221,18 +239,27 @@ export function parsePlacement(
   let qr: string | undefined;
 
   if (url.includes(OZON_ENDPOINTS.transferByBarcode)) {
-    const raw = (data as any)?.transferSuccess?.cell;
-    const text = shelfToCode(raw);
-    if (!text) return null;
-    qr = shelfQr(data, "transferSuccess") ?? findBarcode(data) ?? undefined;
+    // {"transferSuccess":{"cell":"382","barcode":{"scanit":"ii…"}}}
+    const ts = (data as any)?.transferSuccess;
+    const parsed = cellOrShelf(ts?.cell);
+    if (!parsed) return null;
+
+    qr =
+      pickQrCode(ts?.barcode) ??
+      (typeof (data as any)?.barcode === "string"
+        ? pickQrCode({ barcode: (data as any).barcode })
+        : null) ??
+      shelfQr(data, "transferSuccess") ??
+      findBarcode(data) ??
+      undefined;
 
     return normalizePlacement({
-      text,
-      kind: "shelf",
+      text: parsed.text,
+      kind: parsed.kind,
       endpoint: "transferByBarcode",
       origin,
       dedupe: "none",
-      raw: String(raw ?? ""),
+      raw: String(ts?.cell ?? ""),
       qr,
     });
   }
@@ -258,18 +285,19 @@ export function parsePlacement(
   }
 
   if (url.includes(OZON_ENDPOINTS.transferPacking)) {
-    const raw = (data as any)?.success?.cell;
-    const text = shelfToCode(raw);
-    if (!text) return null;
-    qr = shelfQr(data, "success") ?? findBarcode(data) ?? undefined;
+    const ok = (data as any)?.success;
+    const parsed = cellOrShelf(ok?.cell);
+    if (!parsed) return null;
+
+    qr = pickQrCode(ok?.barcode) ?? shelfQr(data, "success") ?? findBarcode(data) ?? undefined;
 
     return normalizePlacement({
-      text,
-      kind: "shelf",
+      text: parsed.text,
+      kind: parsed.kind,
       endpoint: "transferPacking",
       origin,
       dedupe: "none",
-      raw: String(raw ?? ""),
+      raw: String(ok?.cell ?? ""),
       qr,
     });
   }

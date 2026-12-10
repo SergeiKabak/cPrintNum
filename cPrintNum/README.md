@@ -899,9 +899,22 @@ QR = `0121553149-0095-1`; если `label` отсутствует, а `barcode` 
 Резолвер срабатывает на каждый скан, поэтому печать по нему можно выключить
 галочкой «По резолверу приёмки (GetResolveEntity)» (`resolve`).
 
-Для полок (`TransferByBarcodeArticle` / `TransferPackingArticle`) номер берётся
-из ответа (`transferSuccess.cell` / `success.cell`), а ШК — из ответа, если он
-там есть, иначе из тела запроса (`pageHook` запоминает тело).
+Для перемещений (`TransferByBarcodeArticle` / `TransferPackingArticle`) номер
+берётся из ответа — `transferSuccess.cell` / `success.cell`, причём в **двух**
+видах (с 2.2.8):
+
+```json
+{"transferSuccess": {"cell": "382", "barcode": {"scanit": "ii15036578797"}}}
+{"transferSuccess": {"cell": "Полка 88", "barcode": {"name": "ii8923223139"}}}
+```
+
+- `"382"`, `"163-1"` → **ячейка** (`kind: "cell"`), печатается как есть;
+- `"Полка 88"` → **полка** (`kind: "shelf"`) → `-88`.
+
+До 2.2.8 разбирался только вариант «Полка N», поэтому при перемещении в обычную
+ячейку (`cell: "382"`) этикетка молча не печаталась. ШК для QR берётся из
+`transferSuccess.barcode` (`scanit`/`name`), затем из корневого `barcode`,
+затем `findBarcode`; иначе — из тела запроса.
 
 `pageHook` (MAIN) перехватывает и запрос, и ответ:
 
