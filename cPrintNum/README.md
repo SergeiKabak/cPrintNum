@@ -294,7 +294,7 @@ PrintNum-<версия>-windows.zip
 | 591–704 | бизнес-логика этикетки: `prepare_label_data` (полка, hybrid/expand, header, точка/подчёркивание) |
 | 705–1023 | GDI: шрифты, `calc_sizes`, `draw_header`, `draw_main_text`, `apply_checker_with_outline`, `draw_label`, `print_text` |
 | 1024–1408 | HTTP: `send_response` (CORS), `read_request`, `handle_request`, `run_server` |
-| 1409–2282 | порт QR-энкодера ricmoo/QRCode (версии 1–40, все ECC) |
+| 2170+ | QR-энкодер Nayuki qrcodegen (MIT, ECC Medium, v1–v10) + быстрый bitset-скоринг масок (v1–v3 u32, v4–v10 u64), GF(256)-таблицы |
 | 2283–2603 | комбинированная QR-этикетка: `pn_qr_encode`, `draw_qr`, `draw_qr_label_core`, `print_qr_label` |
 | 2604–2746 | демо-рендер в BMP: `demo_render_bmp` (`--demo-file`), `demo_qr_label_render` (`--demo-qr`) |
 | 2747–2859 | `wWinMain`: разбор argv, `PRINTNUM_DRY_RUN`, выбор режима |
@@ -335,6 +335,7 @@ PrintNum-<версия>-windows.zip
 | `outlineMm` | number | `5` | толщина обводки в **0.01 мм** (5 = 0.05 мм ≈ 1 px) — одинаковая для любого числа цифр |
 |  |  |  | ⚠️ единица изменилась: раньше было 0.1 мм (5 = 0.5 мм), теперь 0.01 мм; значения 1–12 = 0.01–0.12 мм (при 203 dpi всё ≤0.125 мм рисуется 1 px) |
 | `qrWithNumber` | bool | **`true`** | печатать QR товара рядом с номером ячейки (без точки) |
+| `qrModulePx` | number | **`3`** | размер модуля QR в px: 3 = 0.375 мм при 203 dpi (−44% чёрных точек QR); `4` — прежний вид; `0` — старый авто-подбор; диапазон 0..8 |
 | `printerMode` | string | `"gdi"` | `"gdi"` — печать через драйвер Windows; `"escpos"` — raw ESC/POS без настроек драйвера |
 | `labelGapMm` | number (0.1 мм) | `30` | зазор между этикетками (die-cut), 30 = 3 мм; только `escpos` |
 | `rawXOffsetMm` | number (0.1 мм) | `0` | сдвиг картинки вправо внутри ленты; только `escpos` |
@@ -398,7 +399,7 @@ Access-Control-Allow-Headers: Content-Type
 | GET | `/status-printer` | — | `200` `{"printerOnline": true\|false}` | — |
 | GET | `/listPrinters` | — | `200` `{"listPrinters":["..."]}` (до 8) | — |
 | GET | `/papers` | — | `200` `{"papers":["43*25",...]}` | — |
-| GET | `/config` | — | `200` полный конфиг + `"features":["shelf-dash","qr-number"]` | — |
+| GET | `/config` | — | `200` полный конфиг + `"features":["shelf-dash","qr-number","qr-module-px"]` | — |
 | GET | `/service` | — | `200` `{"installed": true\|false}` | — |
 | POST | `/config` | частичный JSON-объект | `200` полный конфиг + `features` | `400` `{"error": "ожидается JSON-объект"}` |
 | POST | `/print-number` | `{"text":"163-1", "qr":"ii19382868529"}` (`qr` необязателен) | `200` `OK` (text/plain) | `400` `no text` / `not a cell number` / `empty` / `cell digits 1..4` / `non-ascii qr`; `503` `stopped` / `no printer` / `printer offline`; `500` `print failed` / `preview failed` |
@@ -466,7 +467,7 @@ curl -s -X POST http://127.0.0.1:5000/print-number \
    **в каждой части номера не больше 4 цифр** (максимум ячейки 9999):
    `163-1`, `1234`, `1234-1234`, `-1234` — ок; `12345`, `12345-1`, `1-12345`,
    `-12345` → `400 cell digits 1..4`;
-   необязательный `qr` (штрихкод товара) проверяется на ASCII 32..127 →
+   необязательный `qr` (штрихкод товара) проверяется на ASCII 32..126 →
    иначе `400 non-ascii qr`; пустой `qr` = печатать как обычно;
 4. `running == false` → `503 stopped`;
 5. `printer == ""` → `503 no printer`;
@@ -564,7 +565,8 @@ expand` → bold + рокировка (число в `main`, префикс в `
 
 - QR кодирует **всё** значение; Byte mode; **ECC Medium (~15%)**;
   версия — автоматически минимальная под длину (поддержаны 1–10,
-  `PNQR_MAX_VERSION 10`); тихая зона 4 модуля.
+  `PNQR_MAX_VERSION 10`); тихая зона 4 модуля; размер модуля — `qrModulePx`
+  (по умолчанию 3 px, клампится под этикетку).
 - Два одинаковых QR: слева и справа.
 - Текст по центру: последние 4 символа — **жирным на новой строке**,
   остальное — обычным.
@@ -572,11 +574,11 @@ expand` → bold + рокировка (число в `main`, префикс в `
   минимум места под текст 88 px, модуль QR — авто (максимально крупный),
   зазор между QR и текстом = 2 модуля + gap, межстрочный зазор 2 px.
 - Размер этикетки берётся из `paper` (`calc_sizes`), DPI — из драйвера.
-- Допустимы только ASCII 32..127 → иначе `400 non-ascii`.
-- Кодировщик — порт [ricmoo/QRCode](https://github.com/ricmoo/QRCode)
-  (MIT, Richard Moore / Project Nayuki), адаптирован под no-CRT
-  (`pnqr_*`, статические таблицы, свой `pnqr_memset/memcpy/strlen`).
-  Матрица проверена побитово против оригинала.
+- Допустимы только ASCII 32..126 → иначе `400 non-ascii`.
+- Кодировщик — [QR Code generator library (C) by Project Nayuki](https://www.nayuki.io/page/qr-code-generator-library)
+  (MIT), адаптирован под single-file/no-CRT/no-malloc: статические функции с
+  префиксом `nq_`, свои `memset/memmove/strlen`. Матрица и маска проверены
+  побитово против эталона Nayuki (включая v4..v10).
 
 ### 3.12. Этикетка «номер + QR товара» (`qrWithNumber`)
 
@@ -596,9 +598,9 @@ expand` → bold + рокировка (число в `main`, префикс в `
 ```
 
 - QR кодирует штрихкод товара целиком (`ii…`), тихая зона 4 модуля,
-  модуль — авто (целое число px). Ширина квадрата: **40%** ширины этикетки
-  для 1–3 цифр и **48%** для 4+ — иначе у коротких номеров QR отбирал
-  ширину, а цифры упирались в неё и не использовали высоту.
+  модуль — `qrModulePx` (по умолчанию 3 px = 0.375 мм при 203 dpi, клампится
+  под доступную ширину/высоту; `0` — старый авто-подбор: 40% ширины для
+  1–3 цифр и 48% для 4+).
 - Номер занимает область слева, зазор до QR — 1 мм (у QR уже есть тихая
   зона); отступы области — 4 px, кегль подбирается тем же `draw_main_text`,
   что и в обычной этикетке; `endLine` (подчёркивание) работает, точка — нет.
@@ -898,7 +900,7 @@ DataMatrix целиком:
 В нём есть непечатаемые разделители (`\u001d`), `*` и base64 — в QR на
 этикетке 43×25 мм это не влезает и не сканируется. Поэтому `pickQrCode()`
 берёт `label`, а `barcode` — только если `label` нет или он битый. Правило
-для выбранного кода одно: печатный ASCII 32..127, до 64 символов
+для выбранного кода одно: печатный ASCII 32..126, до 64 символов
 (`QR_PAYLOAD_RE`); сервер принимает любую такую строку в поле `qr`.
 
 Проверено на реальном ответе КИЗ-товара: `label: "0121553149-0095-1"` →
@@ -1063,7 +1065,7 @@ QR = `0121553149-0095-1`; если `label` отсутствует, а `barcode` 
 - константы как в C: поля 0.5 мм, зазор 0.125 мм, префикс 4 мм,
   суффикс 6 мм, отношение min-текста `88/344`, тихая зона 4 модуля,
   сжатие текста до 8/10 px;
-- отклоняет пустую строку и не-ASCII (32..127) — те же ошибки, что сервер;
+- отклоняет пустую строку и не-ASCII (32..126) — те же ошибки, что сервер;
 - `createCanvasTextMeasurer()` — точное измерение, как GDI;
 - `parsePaperSize("43*25")` → `{widthMm:43, heightMm:25}`.
 
@@ -1428,7 +1430,7 @@ content script отвечает `SETTINGS { scanGuard }` на `SETTINGS_REQUEST`
 | `503 no printer` | `printer:""` | `GET /config`, `GET /listPrinters` | выбрать принтер в popup |
 | `503 printer offline` | spooler: OFFLINE/ERROR/paper out/jam, или `WORK_OFFLINE` | `GET /status-printer` | включить принтер/убрать offline |
 | `400 not a cell number` | в `/print-number` ушёл текст с кириллицей/ШК | лог `lastAutoPrintEvent`, консоль | печатать только ячейки/полки; QR — через `/print-barcode` |
-| `400 non-ascii` | в QR-этикетку попала кириллица | текст в BarcodeGenerator | только ASCII 32..127 |
+| `400 non-ascii` | в QR-этикетку попала кириллица | текст в BarcodeGenerator | только ASCII 32..126 |
 | полки не печатают, подсказка «Обновите PrintNum» | нет `features:["shelf-dash"]` | `GET /config` | обновить exe |
 | автопечать молчит | `autoPrint.mode = off`, не та страница, выключены `shelf`/`packing`, дедуп | `chrome.storage.local.autoPrint`, `lastAutoPrintEvent` | выбрать режим `xhr`, открыть нужный раздел |
 | после обновления расширения ничего не ловится | старые content scripts/pageHook в открытой вкладке | консоль: `Extension context invalidated` | перезагрузить вкладку Ozon (F5) |
@@ -1701,7 +1703,7 @@ QR-этикетка декодируется `zbarimg` в исходное зн�
 ## Лицензия и авторы
 
 - Проект: **MIT**.
-- QR-энкодер: порт [ricmoo/QRCode](https://github.com/ricmoo/QRCode) — MIT,
-  © Richard Moore / Project Nayuki.
+- QR-энкодер: [Project Nayuki qrcodegen](https://www.nayuki.io/page/qr-code-generator-library) — MIT,
+  © Project Nayuki.
 - Расширение: автор **Кирилл** (Telegram: `@aim_stars`).
 - Chrome Web Store: «PrintNum — Печать Ячеек (Ozon)».

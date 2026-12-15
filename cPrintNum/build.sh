@@ -43,7 +43,7 @@ OBJDUMP="${TARGET}-objdump"
 # Общие флаги: без CRT, свой entry point wWinMain, свои strlen/memcpy.
 # -Os: минимальный размер кода. -fdata-sections НЕ используем — множество
 # static-буферов в отдельных секциях раздувает PE из-за выравнивания.
-COMMON_FLAGS="-municode -Os -s -Wall -static -nostdlib -e wWinMain -ffreestanding -fno-builtin -ffunction-sections -Wl,--gc-sections"
+COMMON_FLAGS="-municode -O2 -s -Wall -static -nostdlib -e wWinMain -ffreestanding -fno-builtin -ffunction-sections -Wl,--gc-sections"
 LIBS="-lgcc -lkernel32 -luser32 -lgdi32 -lwinspool -lws2_32 -lshell32"
 
 echo "=== Сборка PrintNum (single-file, Win7) + расширение ==="

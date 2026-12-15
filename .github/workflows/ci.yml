@@ -2,12 +2,13 @@ name: CI
 
 # Что проверяем на каждый push и на каждый PR:
 #   1. C-служба собирается под Win7 x64 без CRT и без предупреждений;
-#   2. расширение проходит tsc + сборку WXT, манифест валиден.
+#   2. на Windows-раннере exe запускается и проходит smoke-тесты CLI/API/preview;
+#   3. расширение проходит tsc + сборку WXT, манифест валиден.
 #
-# Smoke-тестов API (wine-ctl.sh test) в CI нет — они запускаются локально
-# (`./wine-ctl.sh start && ./wine-ctl.sh test`, 27 проверок). Причины: wine с
-# i386-архитектурой ставится на раннер минутами и часто висит на apt, а сервис
-# всё равно печатает через принтер Windows — воспроизвести окружение ПВЗ нельзя.
+# Локальные smoke-тесты под Wine (`./wine-ctl.sh start && ./wine-ctl.sh test`)
+# остаются отдельно: wine на Linux-раннере ставится медленно/нестабильно.
+# Windows-job проверяет реальный запуск exe, previewDir → BMP, HTTP API,
+# config/qrModulePx и CLI-демо, без физического принтера.
 
 on:
   # Любая ветка: проверки нужны и в feature-ветках, не только после мержа.
@@ -63,7 +64,7 @@ jobs:
       - name: "-Wall -Wextra без предупреждений"
         working-directory: cPrintNum
         run: |
-          out=$(${TARGET}-gcc -municode -Os -Wall -Wextra -static -nostdlib \
+          out=$(${TARGET}-gcc -municode -O2 -Wall -Wextra -static -nostdlib \
                  -e wWinMain -ffreestanding -fno-builtin -mwindows \
                  -c printnum-win7.c -o /tmp/check.o 2>&1 || true)
           if [ -n "$out" ]; then
@@ -81,6 +82,133 @@ jobs:
             cPrintNum/printnum-win7.exe
             cPrintNum/config.json
           retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  windows-smoke:
+    name: Windows smoke (exe, CLI, API, previewDir)
+    runs-on: windows-latest
+    needs: server
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Скачать exe и config из server-job
+        uses: actions/download-artifact@v4
+        with:
+          name: server-exe
+          path: artifact
+
+      - name: Найти exe и config
+        id: find
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem -Path artifact -Recurse -Filter printnum-win7.exe | Select-Object -First 1).FullName
+          if (-not $exe) { throw "printnum-win7.exe не найден в artifact" }
+          $cfg = (Get-ChildItem -Path artifact -Recurse -Filter config.json | Select-Object -First 1).FullName
+          if (-not $cfg) { throw "config.json не найден в artifact" }
+          "exe=$exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "config=$cfg" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "exe: $exe"
+          Write-Host "config: $cfg"
+
+      - name: CLI-демо и raw-дампы без принтера
+        shell: pwsh
+        run: |
+          $exe = "${{ steps.find.outputs.exe }}"
+          $outDir = Join-Path $env:RUNNER_TEMP "pn-demo"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          $cmds = @(
+            @("--demo-file", "45", "$outDir\num.bmp"),
+            @("--demo-qr", "ii19382868529", "$outDir\qr.bmp"),
+            @("--demo-cell-qr", "163-1", "ii19382868529", "$outDir\cell.bmp"),
+            @("--raw-dump", "163-1", "ii19382868529", "$outDir\label.bin"),
+            @("--raw-dump-barcode", "ii19382868529", "$outDir\qrcode.bin")
+          )
+          foreach ($c in $cmds) {
+            $p = Start-Process -FilePath $exe -ArgumentList $c -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "команда завершилась с кодом $($p.ExitCode): $($c -join ' ')" }
+          }
+          foreach ($f in @("num.bmp","qr.bmp","cell.bmp")) {
+            $path = Join-Path $outDir $f
+            if (-not (Test-Path $path)) { throw "нет файла $f" }
+            $b = [IO.File]::ReadAllBytes($path)
+            if ($b.Length -lt 1100 -or $b[0] -ne 0x42 -or $b[1] -ne 0x4D) { throw "битый BMP: $f" }
+            $w = [BitConverter]::ToInt32($b, 18)
+            $h = [BitConverter]::ToInt32($b, 22)
+            if ($w -ne 344 -or [Math]::Abs($h) -ne 200) { throw "неверный размер BMP $f : ${w}x${h}" }
+            Write-Host "OK BMP $f ${w}x${h}"
+          }
+          foreach ($f in @("label.bin","qrcode.bin")) {
+            $path = Join-Path $outDir $f
+            if (-not (Test-Path $path)) { throw "нет файла $f" }
+            $b = [IO.File]::ReadAllBytes($path)
+            if ($b.Length -lt 8 -or $b[0] -ne 0x1B -or $b[1] -ne 0x40) { throw "raw-поток $f не начинается с ESC @" }
+            Write-Host "OK raw $f: $($b.Length) байт"
+          }
+
+      - name: HTTP API smoke + previewDir (без принтера)
+        shell: pwsh
+        run: |
+          $exe = "${{ steps.find.outputs.exe }}"
+          $appdata = Join-Path $env:RUNNER_TEMP "pn-appdata"
+          $preview = Join-Path $env:RUNNER_TEMP "pn-preview"
+          New-Item -ItemType Directory -Path $appdata, $preview -Force | Out-Null
+          $env:APPDATA = $appdata
+          $proc = Start-Process -FilePath $exe -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 60; $i++) {
+              try {
+                $r = Invoke-RestMethod -Uri "http://127.0.0.1:5000/" -TimeoutSec 2
+                if ($r.status) { $ready = $true; break }
+              } catch {}
+              Start-Sleep -Milliseconds 250
+            }
+            if (-not $ready) { throw "служба не поднялась на 127.0.0.1:5000" }
+
+            $cfg = Invoke-RestMethod -Uri "http://127.0.0.1:5000/config" -TimeoutSec 5
+            if ($cfg.qrModulePx -ne 3) { throw "qrModulePx по умолчанию не 3: $($cfg.qrModulePx)" }
+            if ($cfg.features -notcontains "qr-module-px") { throw "в features нет qr-module-px" }
+            Write-Host "GET /config OK: qrModulePx=$($cfg.qrModulePx), features=$($cfg.features -join ',')"
+
+            $body = @{ previewDir = $preview; qrModulePx = 3; paper = "43*25"; running = $true } | ConvertTo-Json -Compress
+            $null = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:5000/config" -ContentType "application/json" -Body $body
+
+            $body = @{ text = "163-1"; qr = "ii19382868529" } | ConvertTo-Json -Compress
+            $resp = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "http://127.0.0.1:5000/print-number" -ContentType "application/json" -Body $body -TimeoutSec 10
+            if ($resp.Content.Trim() -ne "OK") { throw "print-number: $($resp.Content)" }
+
+            $body = @{ text = "ii19382868529" } | ConvertTo-Json -Compress
+            $resp = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "http://127.0.0.1:5000/print-barcode" -ContentType "application/json" -Body $body -TimeoutSec 10
+            if ($resp.Content.Trim() -ne "OK") { throw "print-barcode: $($resp.Content)" }
+
+            $bad = $false
+            try {
+              $body = @{ text = "12345"; qr = "ii19382868529" } | ConvertTo-Json -Compress
+              $null = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "http://127.0.0.1:5000/print-number" -ContentType "application/json" -Body $body -TimeoutSec 5
+            } catch {
+              if ([int]$_.Exception.Response.StatusCode -eq 400) { $bad = $true }
+            }
+            if (-not $bad) { throw "ожидался 400 для text=12345" }
+            Write-Host "POST validation OK: 400 для 12345"
+
+            $bmps = @(Get-ChildItem -Path $preview -Filter *.bmp)
+            if ($bmps.Count -lt 2) { throw "в previewDir ожидалось 2 BMP, найдено $($bmps.Count)" }
+            foreach ($f in $bmps) {
+              $b = [IO.File]::ReadAllBytes($f.FullName)
+              if ($b.Length -lt 1100 -or $b[0] -ne 0x42 -or $b[1] -ne 0x4D) { throw "битый preview BMP: $($f.Name)" }
+              $w = [BitConverter]::ToInt32($b, 18); $h = [BitConverter]::ToInt32($b, 22)
+              if ($w -ne 344 -or [Math]::Abs($h) -ne 200) { throw "неверный размер preview BMP $($f.Name): ${w}x${h}" }
+              Write-Host "OK preview $($f.Name) ${w}x${h}"
+            }
+
+            $saved = Join-Path $appdata "PrintNum\config.json"
+            if (-not (Test-Path $saved)) { throw "config.json не сохранён в APPDATA" }
+            $j = Get-Content $saved -Raw | ConvertFrom-Json
+            if ($j.qrModulePx -ne 3) { throw "qrModulePx не сохранился в config.json" }
+            Write-Host "OK config.json saved"
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
 
   # ---------------------------------------------------------------------------
   extension:

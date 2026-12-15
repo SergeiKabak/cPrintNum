@@ -90,19 +90,37 @@ static const wchar_t *sstr(const wchar_t *hay, const wchar_t *needle) {
 }
 
 static long long stoi(const wchar_t *s) {
+    const long long lim = 9223372036854775807LL;
     long long v = 0;
     BOOL neg = FALSE;
     if (*s == L'-') { neg = TRUE; s++; }
-    while (*s >= L'0' && *s <= L'9') { v = v * 10 + (*s - L'0'); s++; }
+    while (*s >= L'0' && *s <= L'9') {
+        int d = (int)(*s - L'0');
+        if (v > (lim - d) / 10)
+            return neg ? (-lim - 1) : lim;   // насыщение без переполнения
+        v = v * 10 + d;
+        s++;
+    }
     return neg ? -v : v;
+}
+
+// Безопасное приведение double к int с клампингом (NaN → lo).
+static int dtoi_clamped(double v, int lo, int hi) {
+    if (!(v >= (double)lo)) return lo;
+    if (v > (double)hi) return hi;
+    return (int)v;
 }
 
 
 static void itos(long long v, wchar_t *out, int cap) {
+    if (cap <= 0) return;
     wchar_t tmp[32];
     int i = 0, j = 0;
     BOOL neg = v < 0;
-    unsigned long long u = neg ? (unsigned long long)(-v) : (unsigned long long)v;
+    // Модуль без UB даже для LLONG_MIN: -(v+1) безопасно, затем +1.
+    unsigned long long u = neg
+        ? (unsigned long long)(-(v + 1)) + 1ULL
+        : (unsigned long long)v;
     if (u == 0) tmp[i++] = L'0';
     while (u > 0) { tmp[i++] = L'0' + (wchar_t)(u % 10); u /= 10; }
     if (neg && j < cap - 1) out[j++] = L'-';
@@ -110,25 +128,76 @@ static void itos(long long v, wchar_t *out, int cap) {
     out[j] = 0;
 }
 
+// Дополнение числа ведущими нулями до width (для timestamp в логе).
+static void itos_pad(long long v, int width, wchar_t *out, int cap) {
+    wchar_t tmp[32];
+    int j = 0;
+    if (cap <= 0) return;
+    itos(v, tmp, 32);
+    int len = slen(tmp);
+    if (v >= 0)
+        for (int z = len; z < width && j < cap - 1; z++) out[j++] = L'0';
+    for (int k = 0; tmp[k] && j < cap - 1; k++) out[j++] = tmp[k];
+    out[j] = 0;
+}
+
 static BOOL utf8_to_wide(const char *src, int src_bytes, wchar_t *dst, int dst_cap) {
+    if (dst_cap <= 0) return FALSE;
     int n = MultiByteToWideChar(CP_UTF8, 0, src, src_bytes, dst, dst_cap - 1);
-    if (n <= 0) { if (dst_cap > 0) dst[0] = 0; return FALSE; }
+    if (n <= 0) { dst[0] = 0; return FALSE; }
+    if (n >= dst_cap) n = dst_cap - 1;
     dst[n] = 0;
     return TRUE;
 }
 
 static BOOL wide_to_utf8(const wchar_t *src, char *dst, int dst_cap) {
+    if (dst_cap <= 0) return FALSE;
     int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, dst_cap - 1, NULL, NULL);
-    if (n <= 0) { if (dst_cap > 0) dst[0] = 0; return FALSE; }
+    if (n <= 0) { dst[0] = 0; return FALSE; }
+    if (n > dst_cap - 1) n = dst_cap - 1;
+    dst[n - 1] = 0;
     return TRUE;
 }
 
-// Экранирование для встраивания в JSON (кавычки и обратные слэши).
+// Экранирование для встраивания в JSON: кавычки, обратный слэш и управляющие
+// символы. Всегда оставляет место под завершающий NUL и не переполняет dst.
 static void jesc(const wchar_t *src, wchar_t *dst, int cap) {
+    static const wchar_t hex[] = L"0123456789abcdef";
     int j = 0;
-    for (int i = 0; src[i] && j < cap - 3; i++) {
-        if (src[i] == L'\\' || src[i] == L'"') dst[j++] = L'\\';
-        dst[j++] = src[i];
+    if (cap <= 0) return;
+    for (int i = 0; src[i]; i++) {
+        wchar_t c = src[i];
+        const wchar_t *rep = NULL;
+        wchar_t ubuf[7];
+        int need;
+
+        if (c == L'\\')      { rep = L"\\\\"; need = 2; }
+        else if (c == L'"')   { rep = L"\\\""; need = 2; }
+        else if (c == L'\n')  { rep = L"\\n"; need = 2; }
+        else if (c == L'\r')  { rep = L"\\r"; need = 2; }
+        else if (c == L'\t')  { rep = L"\\t"; need = 2; }
+        else if (c == L'\b')  { rep = L"\\b"; need = 2; }
+        else if (c == L'\f')  { rep = L"\\f"; need = 2; }
+        else if (c < 0x20) {
+            ubuf[0] = L'\\';
+            ubuf[1] = L'u';
+            ubuf[2] = L'0';
+            ubuf[3] = L'0';
+            ubuf[4] = hex[(c >> 4) & 0xF];
+            ubuf[5] = hex[c & 0xF];
+            ubuf[6] = 0;
+            rep = ubuf;
+            need = 6;
+        } else {
+            need = 1;
+        }
+
+        if (j + need > cap - 1) break; // не помещается — обрезаем целиком
+        if (rep) {
+            for (int k = 0; k < need; k++) dst[j++] = rep[k];
+        } else {
+            dst[j++] = c;
+        }
     }
     dst[j] = 0;
 }
@@ -150,6 +219,7 @@ typedef struct {
     long    expand;
     BOOL    running;
     BOOL    qr_with_number; // QR товара рядом с номером ячейки (без точки)
+    long    qr_module_px;   // размер модуля QR в px (0 = авто, 3 = 0.375 мм при 203 dpi)
     wchar_t printer_mode[16];   // "gdi" (драйвер) | "escpos" (raw, без драйвера)
     long    label_gap_mm_x10;   // зазор между этикетками, 0.1 мм (30 = 3 мм)
     long    raw_x_offset_mm_x10;// сдвиг растра вправо, 0.1 мм
@@ -177,6 +247,7 @@ static void cfg_defaults(Config *c) {
     c->expand = 500;
     c->running = TRUE;
     c->qr_with_number = TRUE;    // по умолчанию QR товара рядом с номером
+    c->qr_module_px = 3;         // 3 px = 0.375 мм при 203 dpi: -44% чёрных точек QR
     scpy(c->printer_mode, 16, L"gdi");
     c->label_gap_mm_x10 = 30;    // 3 мм между этикетками (die-cut)
     c->raw_x_offset_mm_x10 = 0;  // без сдвига
@@ -223,17 +294,18 @@ static BOOL read_text_file(const wchar_t *path, wchar_t *out, int out_cap) {
     return utf8_to_wide(buf, (int)got, out, out_cap);
 }
 
-static void write_text_file(const wchar_t *path, const wchar_t *text) {
+static BOOL write_text_file(const wchar_t *path, const wchar_t *text) {
     static char buf[JSON_MAX];
-    if (!wide_to_utf8(text, buf, JSON_MAX)) return;
+    if (!wide_to_utf8(text, buf, JSON_MAX)) return FALSE;
     HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
     DWORD need = 0;
     while (buf[need]) need++;
     DWORD wrote = 0;
-    WriteFile(h, buf, need, &wrote, NULL);
+    BOOL ok = WriteFile(h, buf, need, &wrote, NULL) && wrote == need;
     CloseHandle(h);
+    return ok;
 }
 
 // --- Логирование в файл ---
@@ -262,9 +334,23 @@ static void log_line(const wchar_t *msg) {
     SYSTEMTIME st;
     GetLocalTime(&st);
     wchar_t line[JSON_MAX];
-    wsprintfW(line, L"[%02d.%02d.%04d %02d:%02d:%02d] %s\r\n",
-              st.wDay, st.wMonth, st.wYear,
-              st.wHour, st.wMinute, st.wSecond, msg);
+    wchar_t num[32];
+    line[0] = 0;
+    scat(line, JSON_MAX, L"[");
+    itos_pad(st.wDay, 2, num, 32);   scat(line, JSON_MAX, num);
+    scat(line, JSON_MAX, L".");
+    itos_pad(st.wMonth, 2, num, 32); scat(line, JSON_MAX, num);
+    scat(line, JSON_MAX, L".");
+    itos_pad(st.wYear, 4, num, 32);  scat(line, JSON_MAX, num);
+    scat(line, JSON_MAX, L" ");
+    itos_pad(st.wHour, 2, num, 32);  scat(line, JSON_MAX, num);
+    scat(line, JSON_MAX, L":");
+    itos_pad(st.wMinute, 2, num, 32); scat(line, JSON_MAX, num);
+    scat(line, JSON_MAX, L":");
+    itos_pad(st.wSecond, 2, num, 32); scat(line, JSON_MAX, num);
+    scat(line, JSON_MAX, L"] ");
+    scat(line, JSON_MAX, msg);       // scat безопасен по cap (JSON_MAX)
+    scat(line, JSON_MAX, L"\r\n");
 
     static char buf[JSON_MAX];
     if (wide_to_utf8(line, buf, JSON_MAX)) {
@@ -296,69 +382,105 @@ static const wchar_t *json_key(const wchar_t *json, const wchar_t *key) {
 // а мы сохраняли оба слэша, и при каждом сохранении их становилось вдвое больше.
 static BOOL json_str(const wchar_t *json, const wchar_t *key, wchar_t *out, int cap) {
     const wchar_t *p = json_key(json, key);
-    if (!p || *p != L'"') return FALSE;
+    if (!p || *p != L'"' || cap <= 0) return FALSE;
     p++;
 
     int i = 0;
-    while (*p && i < cap - 1) {
-        wchar_t c = *p;
-
-        if (c == L'"') break;
-
-        if (c != L'\\') { out[i++] = c; p++; continue; }
-
-        wchar_t e = p[1];
-        if (!e) break;
-
-        switch (e) {
-            case L'\\': c = L'\\'; p += 2; break;
-            case L'"':  c = L'"';  p += 2; break;
-            case L'/':  c = L'/';  p += 2; break;
-            case L'n':  c = L'\n'; p += 2; break;
-            case L't':  c = L'\t'; p += 2; break;
-            case L'r':  c = L'\r'; p += 2; break;
-            case L'b':  c = L'\b'; p += 2; break;
-            case L'f':  c = L'\f'; p += 2; break;
-            case L'u': {
-                unsigned v = 0;
-                BOOL ok = TRUE;
-                for (int k = 0; k < 4; k++) {
-                    wchar_t h = p[2 + k];
-                    unsigned d;
-                    if (h >= L'0' && h <= L'9')      d = (unsigned)(h - L'0');
-                    else if (h >= L'a' && h <= L'f') d = (unsigned)(h - L'a' + 10);
-                    else if (h >= L'A' && h <= L'F') d = (unsigned)(h - L'A' + 10);
-                    else { ok = FALSE; break; }
-                    v = v * 16 + d;
-                }
-                if (ok) { c = (wchar_t)v; p += 6; }
-                else    { c = e;          p += 2; }
-                break;
-            }
-            default: c = e; p += 2; break;
+    while (*p) {
+        if (*p == L'"') {          // обязательная закрывающая кавычка
+            out[i] = 0;
+            return TRUE;
         }
 
+        wchar_t c;
+        if (*p != L'\\') {
+            c = *p;
+            p++;
+        } else {
+            wchar_t e = p[1];
+            if (!e) return FALSE;
+            switch (e) {
+                case L'\\': c = L'\\'; p += 2; break;
+                case L'"':  c = L'"';  p += 2; break;
+                case L'/':  c = L'/';  p += 2; break;
+                case L'n':  c = L'\n'; p += 2; break;
+                case L't':  c = L'\t'; p += 2; break;
+                case L'r':  c = L'\r'; p += 2; break;
+                case L'b':  c = L'\b'; p += 2; break;
+                case L'f':  c = L'\f'; p += 2; break;
+                case L'u': {
+                    unsigned v = 0;
+                    BOOL ok = TRUE;
+                    for (int k = 0; k < 4; k++) {
+                        wchar_t h = p[2 + k];
+                        unsigned d;
+                        if (!h) { ok = FALSE; break; } // не читаем дальше NUL
+                        if (h >= L'0' && h <= L'9')      d = (unsigned)(h - L'0');
+                        else if (h >= L'a' && h <= L'f') d = (unsigned)(h - L'a' + 10);
+                        else if (h >= L'A' && h <= L'F') d = (unsigned)(h - L'A' + 10);
+                        else { ok = FALSE; break; }
+                        v = v * 16 + d;
+                    }
+                    if (ok) { c = (wchar_t)v; p += 6; }
+                    else    { c = e;          p += 2; }
+                    break;
+                }
+                default: c = e; p += 2; break;
+            }
+        }
+
+        if (i >= cap - 1) return FALSE; // не влезает в cap (с NUL) — не обрезаем
         out[i++] = c;
     }
 
-    out[i] = 0;
-    return TRUE;
+    return FALSE; // строка закончилась без закрывающей кавычки
 }
 
 static BOOL json_bool(const wchar_t *json, const wchar_t *key, BOOL *out) {
     const wchar_t *p = json_key(json, key);
     if (!p) return FALSE;
-    if (p[0] == L't' && p[1] == L'r' && p[2] == L'u' && p[3] == L'e') { *out = TRUE; return TRUE; }
-    if (p[0] == L'f' && p[1] == L'a' && p[2] == L'l' && p[3] == L's' && p[4] == L'e') { *out = FALSE; return TRUE; }
+    if (p[0] == L't' && p[1] == L'r' && p[2] == L'u' && p[3] == L'e') {
+        wchar_t d = p[4];
+        if (d == 0 || d == L',' || d == L'}' || d == L']' ||
+            d == L' ' || d == L'\t' || d == L'\r' || d == L'\n') {
+            *out = TRUE;
+            return TRUE;
+        }
+        return FALSE;
+    }
+    if (p[0] == L'f' && p[1] == L'a' && p[2] == L'l' && p[3] == L's' && p[4] == L'e') {
+        wchar_t d = p[5];
+        if (d == 0 || d == L',' || d == L'}' || d == L']' ||
+            d == L' ' || d == L'\t' || d == L'\r' || d == L'\n') {
+            *out = FALSE;
+            return TRUE;
+        }
+    }
     return FALSE;
 }
 
 static BOOL json_long(const wchar_t *json, const wchar_t *key, long *out) {
     const wchar_t *p = json_key(json, key);
     if (!p) return FALSE;
-    if (*p == L'"') p++;                       // значение в кавычках тоже берём
-    if (*p < L'0' || *p > L'9') return FALSE;
-    *out = (long)stoi(p);
+    BOOL quoted = FALSE;
+    if (*p == L'"') { quoted = TRUE; p++; }    // значение в кавычках тоже берём
+    if (*p < L'0' || *p > L'9') return FALSE;  // отрицательные/мусор не берём
+    const long long lim = 2147483647LL;         // LONG_MAX (Win64 = 32 бита)
+    long long v = 0;
+    while (*p >= L'0' && *p <= L'9') {
+        int d = (int)(*p - L'0');
+        if (v > (lim - d) / 10) return FALSE;   // переполнение long
+        v = v * 10 + d;
+        p++;
+    }
+    if (quoted) {
+        if (*p != L'"') return FALSE;
+        p++;
+    }
+    while (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n') p++;
+    if (*p && *p != L',' && *p != L'}' && *p != L']' && *p != L'"')
+        return FALSE;                           // мусор после числа
+    *out = (long)v;
     return TRUE;
 }
 
@@ -412,15 +534,31 @@ static void cfg_load(void) {
     json_bool(json, L"checker", &g_cfg.checker);
     {
         long v = g_cfg.checker_mm_x10;
-        if (json_long(json, L"checkerMm", &v)) g_cfg.checker_mm_x10 = v < 1 ? 1 : v;
+        if (json_long(json, L"checkerMm", &v)) {
+            if (v < 1) v = 1;
+            if (v > 5000) v = 5000;
+            g_cfg.checker_mm_x10 = v;
+        }
     }
     json_bool(json, L"outline", &g_cfg.outline);
     {
         long v = g_cfg.outline_mm_x100;
-        if (json_long(json, L"outlineMm", &v)) g_cfg.outline_mm_x100 = v < 0 ? 0 : v;
+        if (json_long(json, L"outlineMm", &v)) {
+            if (v < 0) v = 0;
+            if (v > 5000) v = 5000;
+            g_cfg.outline_mm_x100 = v;
+        }
     }
     json_bool(json, L"running", &g_cfg.running);
     json_bool(json, L"qrWithNumber", &g_cfg.qr_with_number);
+    {
+        long v = g_cfg.qr_module_px;
+        if (json_long(json, L"qrModulePx", &v)) {
+            if (v < 0) v = 0;
+            if (v > 8) v = 8;
+            g_cfg.qr_module_px = v;
+        }
+    }
     {
         wchar_t t[MAX_PATH];
         if (json_str(json, L"printerMode", t, 16)) scpy(g_cfg.printer_mode, 16, t);
@@ -431,11 +569,19 @@ static void cfg_load(void) {
     }
     {
         long v = g_cfg.label_gap_mm_x10;
-        if (json_long(json, L"labelGapMm", &v)) g_cfg.label_gap_mm_x10 = v < 0 ? 0 : v;
+        if (json_long(json, L"labelGapMm", &v)) {
+            if (v < 0) v = 0;
+            if (v > 5000) v = 5000;
+            g_cfg.label_gap_mm_x10 = v;
+        }
     }
     {
         long v = g_cfg.raw_x_offset_mm_x10;
-        if (json_long(json, L"rawXOffsetMm", &v)) g_cfg.raw_x_offset_mm_x10 = v < 0 ? 0 : v;
+        if (json_long(json, L"rawXOffsetMm", &v)) {
+            if (v < 0) v = 0;
+            if (v > 5000) v = 5000;
+            g_cfg.raw_x_offset_mm_x10 = v;
+        }
     }
     {
         long v = g_cfg.raw_port;
@@ -443,7 +589,11 @@ static void cfg_load(void) {
     }
     {
         long e = g_cfg.expand;
-        if (json_long(json, L"expand", &e)) g_cfg.expand = e < 1 ? 1 : e;
+        if (json_long(json, L"expand", &e)) {
+            if (e < 1) e = 1;
+            if (e > 1000000000L) e = 1000000000L;
+            g_cfg.expand = e;
+        }
     }
     json_papers(json, &g_cfg);
 }
@@ -451,14 +601,14 @@ static void cfg_load(void) {
 // --- Мини-JSON сериализация (запись) ---
 
 static void cfg_to_json(Config *c, wchar_t *out, int cap) {
-    wchar_t esc[512];
+    wchar_t esc[2048];
     wchar_t num[32];
     out[0] = 0;
 
     scat(out, cap, L"{\"printer\":\"");
-    jesc(c->printer, esc, 512); scat(out, cap, esc);
+    jesc(c->printer, esc, 2048); scat(out, cap, esc);
     scat(out, cap, L"\",\"paper\":\"");
-    jesc(c->paper, esc, 512); scat(out, cap, esc);
+    jesc(c->paper, esc, 2048); scat(out, cap, esc);
     scat(out, cap, L"\",\"idNum\":");
     scat(out, cap, c->id_num ? L"true" : L"false");
     scat(out, cap, L",\"endLine\":");
@@ -482,17 +632,20 @@ static void cfg_to_json(Config *c, wchar_t *out, int cap) {
     scat(out, cap, c->running ? L"true" : L"false");
     scat(out, cap, L",\"qrWithNumber\":");
     scat(out, cap, c->qr_with_number ? L"true" : L"false");
+    itos(c->qr_module_px, num, 32);
+    scat(out, cap, L",\"qrModulePx\":");
+    scat(out, cap, num);
 
     scat(out, cap, L",\"printerMode\":\"");
-    jesc(c->printer_mode, esc, 512); scat(out, cap, esc);
+    jesc(c->printer_mode, esc, 2048); scat(out, cap, esc);
     scat(out, cap, L"\",\"rawTransport\":\"");
-    jesc(c->raw_transport, esc, 512); scat(out, cap, esc);
+    jesc(c->raw_transport, esc, 2048); scat(out, cap, esc);
     scat(out, cap, L"\",\"rawHost\":\"");
-    jesc(c->raw_host, esc, 512); scat(out, cap, esc);
+    jesc(c->raw_host, esc, 2048); scat(out, cap, esc);
     scat(out, cap, L"\",\"rawInitHex\":\"");
-    jesc(c->raw_init_hex, esc, 512); scat(out, cap, esc);
+    jesc(c->raw_init_hex, esc, 2048); scat(out, cap, esc);
     scat(out, cap, L"\",\"previewDir\":\"");
-    jesc(c->preview_dir, esc, 512); scat(out, cap, esc);
+    jesc(c->preview_dir, esc, 2048); scat(out, cap, esc);
     scat(out, cap, L"\",\"labelGapMm\":");
     itos(c->label_gap_mm_x10, num, 32); scat(out, cap, num);
     scat(out, cap, L",\"rawXOffsetMm\":");
@@ -504,7 +657,7 @@ static void cfg_to_json(Config *c, wchar_t *out, int cap) {
     for (int i = 0; i < c->papers_count; i++) {
         if (i) scat(out, cap, L",");
         scat(out, cap, L"\"");
-        jesc(c->papers[i], esc, 512);
+        jesc(c->papers[i], esc, 2048);
         scat(out, cap, esc);
         scat(out, cap, L"\"");
     }
@@ -519,7 +672,7 @@ static void cfg_to_api_json(wchar_t *out, int cap) {
     int n = slen(out);
     if (n > 0 && out[n - 1] == L'}') {
         out[--n] = 0;
-        scat(out, cap, L",\"features\":[\"shelf-dash\", \"qr-number\"]}");
+        scat(out, cap, L",\"features\":[\"shelf-dash\", \"qr-number\", \"qr-module-px\"]}");
     }
 }
 
@@ -534,15 +687,31 @@ static void cfg_apply_json(const wchar_t *body) {
     json_bool(body, L"checker", &g_cfg.checker);
     {
         long v = g_cfg.checker_mm_x10;
-        if (json_long(body, L"checkerMm", &v)) g_cfg.checker_mm_x10 = v < 1 ? 1 : v;
+        if (json_long(body, L"checkerMm", &v)) {
+            if (v < 1) v = 1;
+            if (v > 5000) v = 5000;
+            g_cfg.checker_mm_x10 = v;
+        }
     }
     json_bool(body, L"outline", &g_cfg.outline);
     {
         long v = g_cfg.outline_mm_x100;
-        if (json_long(body, L"outlineMm", &v)) g_cfg.outline_mm_x100 = v < 0 ? 0 : v;
+        if (json_long(body, L"outlineMm", &v)) {
+            if (v < 0) v = 0;
+            if (v > 5000) v = 5000;
+            g_cfg.outline_mm_x100 = v;
+        }
     }
     json_bool(body, L"running", &g_cfg.running);
     json_bool(body, L"qrWithNumber", &g_cfg.qr_with_number);
+    {
+        long v = g_cfg.qr_module_px;
+        if (json_long(body, L"qrModulePx", &v)) {
+            if (v < 0) v = 0;
+            if (v > 8) v = 8;
+            g_cfg.qr_module_px = v;
+        }
+    }
     {
         wchar_t t[MAX_PATH];
         if (json_str(body, L"printerMode", t, 16)) scpy(g_cfg.printer_mode, 16, t);
@@ -553,11 +722,19 @@ static void cfg_apply_json(const wchar_t *body) {
     }
     {
         long v = g_cfg.label_gap_mm_x10;
-        if (json_long(body, L"labelGapMm", &v)) g_cfg.label_gap_mm_x10 = v < 0 ? 0 : v;
+        if (json_long(body, L"labelGapMm", &v)) {
+            if (v < 0) v = 0;
+            if (v > 5000) v = 5000;
+            g_cfg.label_gap_mm_x10 = v;
+        }
     }
     {
         long v = g_cfg.raw_x_offset_mm_x10;
-        if (json_long(body, L"rawXOffsetMm", &v)) g_cfg.raw_x_offset_mm_x10 = v < 0 ? 0 : v;
+        if (json_long(body, L"rawXOffsetMm", &v)) {
+            if (v < 0) v = 0;
+            if (v > 5000) v = 5000;
+            g_cfg.raw_x_offset_mm_x10 = v;
+        }
     }
     {
         long v = g_cfg.raw_port;
@@ -565,17 +742,21 @@ static void cfg_apply_json(const wchar_t *body) {
     }
     {
         long e;
-        if (json_long(body, L"expand", &e)) g_cfg.expand = e < 1 ? 1 : e;
+        if (json_long(body, L"expand", &e)) {
+            if (e < 1) e = 1;
+            if (e > 1000000000L) e = 1000000000L;
+            g_cfg.expand = e;
+        }
     }
     json_papers(body, &g_cfg);
 }
 
-static void cfg_save(void) {
+static BOOL cfg_save(void) {
     wchar_t path[MAX_PATH];
     cfg_path(path, MAX_PATH);
     static wchar_t json[JSON_MAX];
     cfg_to_json(&g_cfg, json, JSON_MAX);
-    write_text_file(path, json);
+    return write_text_file(path, json);
 }
 
 // ============================================================
@@ -587,13 +768,16 @@ static int list_printers(wchar_t out[][256], int max_count) {
     DWORD needed = 0, returned = 0;
     EnumPrintersW(PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS, NULL, 4,
                   NULL, 0, &needed, &returned);
-    if (needed == 0) return 0;
+    if (needed == 0 || needed > 1024u * 1024u) return 0;
 
-    static unsigned char buf[4096];
-    if (needed > sizeof(buf)) needed = sizeof(buf);
+    BYTE *buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, (size_t)needed);
+    if (!buf) return 0;
+    DWORD got = needed;
     if (!EnumPrintersW(PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS, NULL, 4,
-                       buf, needed, &needed, &returned))
+                       buf, got, &needed, &returned)) {
+        HeapFree(GetProcessHeap(), 0, buf);
         return 0;
+    }
 
     PRINTER_INFO_4W *info = (PRINTER_INFO_4W *)buf;
     int count = 0;
@@ -603,6 +787,7 @@ static int list_printers(wchar_t out[][256], int max_count) {
             count++;
         }
     }
+    HeapFree(GetProcessHeap(), 0, buf);
     return count;
 }
 
@@ -617,24 +802,26 @@ static BOOL status_printer(const wchar_t *name) {
 
     DWORD needed = 0;
     GetPrinterW(h, 2, NULL, 0, &needed);
-    if (needed == 0) { ClosePrinter(h); return FALSE; }
+    if (needed == 0 || needed > 1024u * 1024u) { ClosePrinter(h); return FALSE; }
 
-    static unsigned char buf[4096];
-    if (needed > sizeof(buf)) needed = sizeof(buf);
+    BYTE *buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, (size_t)needed);
+    if (!buf) { ClosePrinter(h); return FALSE; }
     BOOL ok = GetPrinterW(h, 2, buf, needed, &needed);
     ClosePrinter(h);
-    if (!ok) return FALSE;
+    if (!ok) { HeapFree(GetProcessHeap(), 0, buf); return FALSE; }
 
     PRINTER_INFO_2W *p2 = (PRINTER_INFO_2W *)buf;
     const DWORD status = p2->Status;
     const DWORD attr = p2->Attributes;
+    BOOL result = TRUE;
 
-    if (attr & 0x00000400) return FALSE;              // WORK_OFFLINE
-    if (status & PRINTER_STATUS_ERROR) return FALSE;
-    if (status & PRINTER_STATUS_OFFLINE) return FALSE;
-    if (status & PRINTER_STATUS_PAPER_JAM) return FALSE;
-    if (status & PRINTER_STATUS_PAPER_OUT) return FALSE;
-    return TRUE;
+    if (attr & 0x00000400) result = FALSE;              // WORK_OFFLINE
+    else if (status & PRINTER_STATUS_ERROR) result = FALSE;
+    else if (status & PRINTER_STATUS_OFFLINE) result = FALSE;
+    else if (status & PRINTER_STATUS_PAPER_JAM) result = FALSE;
+    else if (status & PRINTER_STATUS_PAPER_OUT) result = FALSE;
+    HeapFree(GetProcessHeap(), 0, buf);
+    return result;
 }
 
 // Кэш статуса принтера на 1 секунду: OpenPrinter+GetPrinter дорогие, а
@@ -680,7 +867,8 @@ static BOOL autostart_installed(void) {
 
 static BOOL install_autostart(wchar_t *out_path, int cap) {
     wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    DWORD exe_len = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (exe_len == 0 || exe_len >= MAX_PATH) return FALSE;
 
     wchar_t path[MAX_PATH];
     autostart_path(path, MAX_PATH);
@@ -696,13 +884,13 @@ static BOOL install_autostart(wchar_t *out_path, int cap) {
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
     static char utf8[2048];
-    wide_to_utf8(cmd, utf8, 2048);
+    if (!wide_to_utf8(cmd, utf8, 2048)) { CloseHandle(h); return FALSE; }
     DWORD need = 0;
     while (utf8[need]) need++;
     DWORD wrote = 0;
-    WriteFile(h, utf8, need, &wrote, NULL);
+    BOOL ok = WriteFile(h, utf8, need, &wrote, NULL) && wrote == need;
     CloseHandle(h);
-    return TRUE;
+    return ok;
 }
 
 static BOOL uninstall_autostart(void) {
@@ -715,7 +903,8 @@ static BOOL uninstall_autostart(void) {
 // Запуск самого себя с --service в отдельном процессе без окна.
 static BOOL spawn_detached_service(void) {
     wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    DWORD exe_len = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (exe_len == 0 || exe_len >= MAX_PATH) return FALSE;
 
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -732,8 +921,13 @@ static BOOL spawn_detached_service(void) {
     scat(cmdline, 1100, exe);
     scat(cmdline, 1100, L"\" --service");
 
-    return CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
-                          CREATE_NO_WINDOW_FLAG, NULL, NULL, &si, &pi);
+    BOOL ok = CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
+                             CREATE_NO_WINDOW_FLAG, NULL, NULL, &si, &pi);
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    return ok;
 }
 
 // ============================================================
@@ -867,15 +1061,30 @@ static void text_extent(HDC hdc, const wchar_t *text, int *w, int *h) {
     *h = sz.cy;
 }
 
-// "30*20" -> (30, 20)
+// "30*20" -> (30, 20), строго: 1..500 мм, только <digits>*<digits>.
 static BOOL parse_paper(const wchar_t *s, int *w, int *h) {
-    *w = 0; *h = 0;
+    if (!s) return FALSE;
+    int wv = 0, hv = 0;
     const wchar_t *p = s;
-    while (*p >= L'0' && *p <= L'9') { *w = *w * 10 + (*p - L'0'); p++; }
+    if (*p < L'0' || *p > L'9') return FALSE;
+    while (*p >= L'0' && *p <= L'9') {
+        wv = wv * 10 + (int)(*p - L'0');
+        if (wv > 500) return FALSE;
+        p++;
+    }
     if (*p != L'*') return FALSE;
     p++;
-    while (*p >= L'0' && *p <= L'9') { *h = *h * 10 + (*p - L'0'); p++; }
-    return *h > 0 && *w > 0;
+    if (*p < L'0' || *p > L'9') return FALSE;
+    while (*p >= L'0' && *p <= L'9') {
+        hv = hv * 10 + (int)(*p - L'0');
+        if (hv > 500) return FALSE;
+        p++;
+    }
+    if (*p != 0) return FALSE;
+    if (wv < 1 || wv > 500 || hv < 1 || hv > 500) return FALSE;
+    *w = wv;
+    *h = hv;
+    return TRUE;
 }
 
 typedef struct {
@@ -885,14 +1094,28 @@ typedef struct {
 static BOOL calc_sizes_dpi(int dx, int dy, const wchar_t *paper, Sizes *s) {
     int w_mm, h_mm;
     if (!parse_paper(paper, &w_mm, &h_mm)) return FALSE;
-    if (dx < 1 || dy < 1) return FALSE;
+    if (w_mm < 1 || w_mm > 500 || h_mm < 1 || h_mm > 500) return FALSE;
+    if (dx < 1 || dx > 100000 || dy < 1 || dy > 100000) return FALSE;
     // Округление, а не усечение: 43 мм при 203 dpi — это 343.6, и усечение
     // давало 343×199 вместо 344×200 (превью не совпадало с печатью).
-    s->width_px  = (int)((w_mm / 25.4) * dx + 0.5);
-    s->height_px = (int)((h_mm / 25.4) * dy + 0.5);
-    s->margin_x  = (int)(s->width_px * 0.05);
-    s->margin_y  = (int)(s->height_px * 0.05);
-    s->max_allowed_w = s->width_px - s->margin_x * 2;
+    double wpxd = (w_mm / 25.4) * dx + 0.5;
+    double hpxd = (h_mm / 25.4) * dy + 0.5;
+    // double→int только после проверки диапазона (без UB).
+    if (!(wpxd >= 8.0 && wpxd <= 4096.0)) return FALSE;
+    if (!(hpxd >= 8.0 && hpxd <= 4096.0)) return FALSE;
+    int width_px  = (int)wpxd;
+    int height_px = (int)hpxd;
+    int margin_x  = width_px / 20;
+    int margin_y  = height_px / 20;
+    int max_allowed_w = width_px - margin_x * 2;
+    if (width_px < 8 || width_px > 4096 ||
+        height_px < 8 || height_px > 4096) return FALSE;
+    if (margin_x < 0 || margin_y < 0 || max_allowed_w <= 0) return FALSE;
+    s->width_px = width_px;
+    s->height_px = height_px;
+    s->margin_x = margin_x;
+    s->margin_y = margin_y;
+    s->max_allowed_w = max_allowed_w;
     return TRUE;
 }
 
@@ -921,15 +1144,19 @@ typedef struct {
 static LabelSurface g_surf;
 
 static BOOL surf_ensure(int w, int h) {
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return FALSE;
     if (g_surf.dc && w <= g_surf.w && h <= g_surf.h) return TRUE;
 
     int nw = w > g_surf.w ? w : g_surf.w;
     int nh = h > g_surf.h ? h : g_surf.h;
     if (nw < 16) nw = 16;
     if (nh < 16) nh = 16;
-    int stride = (nw * 3 + 3) & ~3;
+    if (nw <= 0 || nh <= 0 || nw > 4096 || nh > 4096) return FALSE;
+    size_t stride = ((size_t)nw * 3 + 3) & ~(size_t)3;
+    if (stride == 0 || (size_t)nh > ((size_t)-1) / stride) return FALSE;
+    size_t alloc_bytes = stride * (size_t)nh;
 
-    BYTE *bits = (BYTE *)HeapAlloc(GetProcessHeap(), 0, (size_t)stride * nh);
+    BYTE *bits = (BYTE *)HeapAlloc(GetProcessHeap(), 0, alloc_bytes);
     if (!bits) return FALSE;
 
     if (g_surf.dc) {
@@ -955,7 +1182,7 @@ static BOOL surf_ensure(int w, int h) {
     g_surf.bits = bits;
     g_surf.w = nw;
     g_surf.h = nh;
-    g_surf.stride = stride;
+    g_surf.stride = (int)stride;
     return TRUE;
 }
 
@@ -1267,17 +1494,22 @@ static int count_digits(const wchar_t *s) {
 // клетка): 1 → 0.5 мм, 2 → 0.25 мм, 3 → 0.125 мм, 4+ → 0.05 мм.
 // Минимум 1 px (на 203 dpi 0.05 мм меньше пикселя), сверху — checkerMm.
 static int checker_cell_px(const Config *c, int dpi, int digits) {
+    if (dpi < 1) dpi = 1;
+    if (dpi > 10000) dpi = 10000;
     double mm;
     if (digits <= 1)      mm = 0.5;
     else if (digits == 2) mm = 0.25;
     else if (digits == 3) mm = 0.125;
     else                  mm = 0.05;
 
-    int cell = (int)(mm / 25.4 * dpi + 0.5);
+    int cell = dtoi_clamped(mm / 25.4 * dpi + 0.5, 0, 4096);
     // 1 px на 203 dpi термобумага печатает «серым» — клетку не видно.
     if (cell < 2) cell = 2;
 
-    int cfg = (int)((c->checker_mm_x10 / 10.0) / 25.4 * dpi + 0.5);
+    long cm = c->checker_mm_x10;
+    if (cm < 0) cm = 0;
+    if (cm > 5000) cm = 5000;
+    int cfg = dtoi_clamped(((double)cm / 10.0) / 25.4 * dpi + 0.5, 0, 4096);
     if (cfg >= 1 && cell > cfg) cell = cfg;   // checkerMm — верхняя граница
     return cell;
 }
@@ -1285,9 +1517,13 @@ static int checker_cell_px(const Config *c, int dpi, int digits) {
 // Толщина обводки — ровно из настроек (по умолчанию 0.5 мм), одинаково для
 // любого количества цифр. 0 = контур выключен.
 static int outline_pen_px(const Config *c, int dpi) {
-    int pen = (int)((c->outline_mm_x100 / 100.0) / 25.4 * dpi + 0.5);
-    if (c->outline_mm_x100 > 0 && pen < 1) pen = 1;   // 0.05 мм < 1 px → 1 px
-    if (pen < 0) pen = 0;
+    if (dpi < 1) dpi = 1;
+    if (dpi > 10000) dpi = 10000;
+    long om = c->outline_mm_x100;
+    if (om < 0) om = 0;
+    if (om > 5000) om = 5000;
+    int pen = dtoi_clamped(((double)om / 100.0) / 25.4 * dpi + 0.5, 0, 4096);
+    if (om > 0 && pen < 1) pen = 1;   // 0.05 мм < 1 px → 1 px
     return pen;
 }
 
@@ -1551,7 +1787,7 @@ static int preview_label(const Config *c, const wchar_t *text,
 
     if (qr_label) {
         draw_qr_label_core(mem, text, s.width_px, s.height_px,
-                           0 /* авто */, 4, 1, 32, 48);
+                           (int)c->qr_module_px, 4, 1, 32, 48);
     } else if (c->qr_with_number && qr && qr[0]) {
         draw_number_qr_core(mem, text, qr, c, s.width_px, s.height_px, dpi);
     } else {
@@ -1751,6 +1987,10 @@ typedef struct {
 static BOOL read_request(SOCKET s, Request *r) {
     static char buf[BODY_MAX * 2];
     int total = 0;
+    int hdr_len = 0;
+    BOOL hdr_found = FALSE;
+    BOOL have_len = FALSE;
+    int content_len = 0;
 
     // Сервер однопоточный: если клиент открыл соединение и молчит, recv
     // висел бы бесконечно и вся печать вставала. 5 с достаточно для
@@ -1773,21 +2013,24 @@ static BOOL read_request(SOCKET s, Request *r) {
                 buf[i + 2] == '\r' && buf[i + 3] == '\n') { hdr_end = buf + i + 4; break; }
         }
         if (!hdr_end) continue;
+        hdr_found = TRUE;
+        hdr_len = (int)(hdr_end - buf);
 
         // Content-Length — ищем прямо в char-буфере, без wide-конверсии
         // заголовка (экономия 64 KB стека на запрос + ускорение).
-        int content_len = 0;
+        have_len = FALSE;
+        content_len = 0;
         {
             static const char key[] = "ontent-Length:";  // 14 символов после 'C'
-            int hdr_len = (int)(hdr_end - buf);
             for (int i = 0; i + 15 <= hdr_len; i++) {
                 if (buf[i] != 'C' && buf[i] != 'c') continue;
                 int j = 0;
                 while (j < 14 && buf[i + 1 + j] == key[j]) j++;
                 if (j == 14) {
+                    have_len = TRUE;
                     const char *p = buf + i + 15;
                     const char *end = buf + hdr_len;
-                    while (p < end && *p == ' ') p++;
+                    while (p < end && (*p == ' ' || *p == '\t')) p++;
                     while (p < end && *p >= '0' && *p <= '9') {
                         content_len = content_len * 10 + (*p++ - '0');
                         if (content_len > BODY_MAX - 1) return FALSE;  // мусор/атака
@@ -1797,10 +2040,11 @@ static BOOL read_request(SOCKET s, Request *r) {
             }
         }
 
-        int body_avail = total - (int)(hdr_end - buf);
-        if (body_avail >= content_len) break;   // всё прочитано
+        int body_avail = total - hdr_len;
+        if (!have_len || body_avail >= content_len) break;   // всё прочитано
     }
-    if (total == 0) return FALSE;
+    if (total == 0 || !hdr_found) return FALSE;
+    if (have_len && total - hdr_len < content_len) return FALSE;  // усечённое тело
     buf[total] = 0;
 
     // Метод.
@@ -1823,6 +2067,8 @@ static BOOL read_request(SOCKET s, Request *r) {
         int j = 0;
         while (wfirst[i] && wfirst[i] != L' ' && wfirst[i] != L'?' && j < 255)
             r->path[j++] = wfirst[i++];
+        if (wfirst[i] && wfirst[i] != L' ' && wfirst[i] != L'?')
+            return FALSE;              // путь длиннее 255 — не обрезаем молча
         r->path[j] = 0;
     }
 
@@ -1830,13 +2076,11 @@ static BOOL read_request(SOCKET s, Request *r) {
     r->body[0] = 0;
     r->body_len = 0;
     {
-        // После пустой строки.
-        for (int i = 0; i + 3 < total; i++) {
-            if (buf[i] == '\r' && buf[i + 1] == '\n' &&
-                buf[i + 2] == '\r' && buf[i + 3] == '\n') {
-                utf8_to_wide(buf + i + 4, total - i - 4, r->body, BODY_MAX);
-                break;
-            }
+        int body_off = hdr_len;        // сразу после CRLFCRLF
+        int body_bytes = have_len ? content_len : (total - body_off);
+        if (body_bytes > 0) {
+            if (!utf8_to_wide(buf + body_off, body_bytes, r->body, BODY_MAX))
+                return FALSE;
         }
         r->body_len = slen(r->body);
     }
@@ -1846,7 +2090,7 @@ static BOOL read_request(SOCKET s, Request *r) {
 // Обработка одного запроса (роутинг, аналог handle в server.rs).
 static void handle_request(SOCKET s, Request *r) {
     static wchar_t json[JSON_MAX];
-    static wchar_t tmp[1024];
+    static wchar_t tmp[2048];
 
     if (r->method == 2) {                       // CORS preflight
         send_response(s, 204, "text/plain", "", 0);
@@ -1874,7 +2118,7 @@ static void handle_request(SOCKET s, Request *r) {
             for (int i = 0; i < count; i++) {
                 if (i) scat(json, JSON_MAX, L",");
                 scat(json, JSON_MAX, L"\"");
-                jesc(printers[i], tmp, 1024);
+                jesc(printers[i], tmp, 2048);
                 scat(json, JSON_MAX, tmp);
                 scat(json, JSON_MAX, L"\"");
             }
@@ -1923,7 +2167,10 @@ static void handle_request(SOCKET s, Request *r) {
                 return;
             }
             cfg_apply_json(b);
-            cfg_save();
+            if (!cfg_save()) {
+                send_json(s, 500, L"{\"error\": \"ошибка сохранения конфигурации\"}");
+                return;
+            }
             cfg_to_api_json(json, JSON_MAX);
             send_json(s, 200, json);
             return;
@@ -1997,7 +2244,7 @@ static void handle_request(SOCKET s, Request *r) {
             if (json_str(r->body, L"qr", qr_text, 256) && qr_text[0]) {
                 BOOL qr_ok = TRUE;
                 for (int i = 0; qr_text[i]; i++)
-                    if (qr_text[i] < 32 || qr_text[i] > 127) { qr_ok = FALSE; break; }
+                    if (qr_text[i] < 32 || qr_text[i] >= 127) { qr_ok = FALSE; break; }
                 if (!qr_ok) { send_text(s, 400, "non-ascii qr"); return; }
             }
 
@@ -2049,10 +2296,10 @@ static void handle_request(SOCKET s, Request *r) {
                 send_text(s, 400, "no text");
                 return;
             }
-            // Только ASCII 32..127 — кириллица отклоняется.
+            // Только ASCII 32..126 — кириллица отклоняется.
             BOOL ascii_ok = TRUE;
             for (int i = 0; text[i]; i++)
-                if (text[i] < 32 || text[i] > 127) { ascii_ok = FALSE; break; }
+                if (text[i] < 32 || text[i] >= 127) { ascii_ok = FALSE; break; }
             if (!ascii_ok) { send_text(s, 400, "non-ascii"); return; }
 
             if (!g_cfg.running) { send_text(s, 503, "stopped"); return; }
@@ -2084,8 +2331,8 @@ static void handle_request(SOCKET s, Request *r) {
             }
             spawn_detached_service();  // ошибка не фатальна
 
-            wchar_t esc[1100];
-            jesc(tmp, esc, 1100);
+            wchar_t esc[2100];
+            jesc(tmp, esc, 2100);
             json[0] = 0;
             scat(json, JSON_MAX, L"{\"ok\": true, \"path\": \"");
             scat(json, JSON_MAX, esc);
@@ -2168,13 +2415,36 @@ static void run_server(void) {
 
 // ============================================================
 // ============================================================
-// QR-код (порт ricmoo/QRCode, MIT: Richard Moore / Project Nayuki)
-// Адаптирован под no-CRT single-file: локальные целочисленные типы и helpers.
+// ============================================================
+// QR-код: QR Code generator library (C) by Project Nayuki (MIT)
+// https://www.nayuki.io/page/qr-code-generator-library
+//
+// Copyright (c) Project Nayuki. (MIT License)
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files (the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions:
+// - The above copyright notice and this permission notice shall be included in
+//   all copies or substantial portions of the Software.
+// - The Software is provided "as is", without warranty of any kind, express or
+//   implied, including but not limited to the warranties of merchantability,
+//   fitness for a particular purpose and noninfringement. In no event shall the
+//   authors or copyright holders be liable for any claim, damages or other
+//   liability, whether in an action of contract, tort or otherwise, arising from,
+//   out of or in connection with the Software or the use or other dealings in the
+//   Software.
+//
+// Адаптировано под single-file/no-CRT/no-malloc: все функции и типы static,
+// с префиксом nq_/NayukiQr; memset/memmove/strlen/strchr/abs/assert заменены
+// локальными хелперами. Алгоритм и таблицы соответствуют qrcodegen.c.
 // ============================================================
 
 typedef unsigned char  pnqr_u8;
 typedef unsigned short pnqr_u16;
 typedef unsigned int   pnqr_u32;
+typedef unsigned long long pnqr_u64;
 typedef signed char    pnqr_s8;
 typedef signed short   pnqr_s16;
 typedef signed int     pnqr_s32;
@@ -2187,9 +2457,6 @@ typedef signed int     pnqr_s32;
 #define ECC_MEDIUM          1
 #define ECC_QUARTILE        2
 #define ECC_HIGH            3
-#ifndef LOCK_VERSION
-#define LOCK_VERSION        0
-#endif
 
 typedef struct PnQr {
     pnqr_u8 version;
@@ -2200,240 +2467,417 @@ typedef struct PnQr {
     pnqr_u8 *modules;
 } PnQr;
 
-static int pnqr_abs(int v) { return v < 0 ? -v : v; }
-static int pnqr_max(int a, int b) { return a > b ? a : b; }
+#define NQ_VERSION_MIN 1
+#define NQ_VERSION_MAX 40
+#define NQ_BUFFER_LEN_FOR_VERSION(n) ((((n) * 4 + 17) * ((n) * 4 + 17) + 7) / 8 + 1)
+#define NQ_BUFFER_LEN_MAX NQ_BUFFER_LEN_FOR_VERSION(NQ_VERSION_MAX)
+#define NQ_REED_SOLOMON_DEGREE_MAX 30
+#define NQ_LENGTH_OVERFLOW (-1)
+#define NQ_INT16_MAX 32767
+#define NQ_LONG_MAX 2147483647L
+#define NQ_SIZE_MAX ((size_t)-1)
+
+#define NQ_MODE_NUMERIC      0x1
+#define NQ_MODE_ALPHANUMERIC 0x2
+#define NQ_MODE_BYTE         0x4
+#define NQ_MODE_KANJI        0x8
+#define NQ_MODE_ECI          0x7
+
+#define NQ_ECC_LOW       0
+#define NQ_ECC_MEDIUM    1
+#define NQ_ECC_QUARTILE  2
+#define NQ_ECC_HIGH      3
+
+#define NQ_MASK_AUTO (-1)
+#define NQ_MASK_0 0
+#define NQ_MASK_1 1
+#define NQ_MASK_2 2
+#define NQ_MASK_3 3
+#define NQ_MASK_4 4
+#define NQ_MASK_5 5
+#define NQ_MASK_6 6
+#define NQ_MASK_7 7
+
+#define NQ_ASSERT(x) ((void)0)
+
+typedef struct NayukiQrSegment {
+    int mode;
+    int numChars;
+    pnqr_u8 *data;
+    int bitLength;
+} NayukiQrSegment;
+
+// ---- локальные замены libc (CRT запрещён) ----
 static void pnqr_memset(void *d, int c, size_t n) {
     unsigned char *p = (unsigned char *)d;
     while (n--) *p++ = (unsigned char)c;
-}
-static void pnqr_memcpy(void *d, const void *s, size_t n) {
-    unsigned char *dp = (unsigned char *)d;
-    const unsigned char *sp = (const unsigned char *)s;
-    while (n--) *dp++ = *sp++;
 }
 static size_t pnqr_strlen(const char *s) {
     const char *p = s;
     while (*p) p++;
     return (size_t)(p - s);
 }
-
-
-#if LOCK_VERSION == 0
-
-static const pnqr_u16 NUM_ERROR_CORRECTION_CODEWORDS[4][40] = {
-    // 1,  2,  3,  4,  5,   6,   7,   8,   9,  10,  11,  12,  13,  14,  15,  16,  17,  18,  19,  20,  21,  22,  23,  24,   25,   26,   27,   28,   29,   30,   31,   32,   33,   34,   35,   36,   37,   38,   39,   40    Error correction level
-    { 10, 16, 26, 36, 48,  64,  72,  88, 110, 130, 150, 176, 198, 216, 240, 280, 308, 338, 364, 416, 442, 476, 504, 560,  588,  644,  700,  728,  784,  812,  868,  924,  980, 1036, 1064, 1120, 1204, 1260, 1316, 1372},  // Medium
-    {  7, 10, 15, 20, 26,  36,  40,  48,  60,  72,  80,  96, 104, 120, 132, 144, 168, 180, 196, 224, 224, 252, 270, 300,  312,  336,  360,  390,  420,  450,  480,  510,  540,  570,  570,  600,  630,  660,  720,  750},  // Low
-    { 17, 28, 44, 64, 88, 112, 130, 156, 192, 224, 264, 308, 352, 384, 432, 480, 532, 588, 650, 700, 750, 816, 900, 960, 1050, 1110, 1200, 1260, 1350, 1440, 1530, 1620, 1710, 1800, 1890, 1980, 2100, 2220, 2310, 2430},  // High
-    { 13, 22, 36, 52, 72,  96, 108, 132, 160, 192, 224, 260, 288, 320, 360, 408, 448, 504, 546, 600, 644, 690, 750, 810,  870,  952, 1020, 1050, 1140, 1200, 1290, 1350, 1440, 1530, 1590, 1680, 1770, 1860, 1950, 2040},  // Quartile
-};
-
-static const pnqr_u8 NUM_ERROR_CORRECTION_BLOCKS[4][40] = {
-    // Version: (note that index 0 is for padding, and is set to an illegal value)
-    // 1, 2, 3, 4, 5, 6, 7, 8, 9,10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40    Error correction level
-    {  1, 1, 1, 2, 2, 4, 4, 4, 5, 5,  5,  8,  9,  9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49},  // Medium
-    {  1, 1, 1, 1, 1, 2, 2, 2, 2, 4,  4,  4,  4,  4,  6,  6,  6,  6,  7,  8,  8,  9,  9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25},  // Low
-    {  1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81},  // High
-    {  1, 1, 2, 2, 4, 4, 6, 6, 8, 8,  8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68},  // Quartile
-};
-
-static const pnqr_u16 NUM_RAW_DATA_MODULES[40] = {
-    //  1,   2,   3,   4,    5,    6,    7,    8,    9,   10,   11,   12,   13,   14,   15,   16,   17,
-      208, 359, 567, 807, 1079, 1383, 1568, 1936, 2336, 2768, 3232, 3728, 4256, 4651, 5243, 5867, 6523,
-    //   18,   19,   20,   21,    22,    23,    24,    25,   26,    27,     28,    29,    30,    31,
-       7211, 7931, 8683, 9252, 10068, 10916, 11796, 12708, 13652, 14628, 15371, 16411, 17483, 18587,
-    //    32,    33,    34,    35,    36,    37,    38,    39,    40
-       19723, 20891, 22091, 23008, 24272, 25568, 26896, 28256, 29648
-};
-
-// @TODO: Put other LOCK_VERSIONS here
-#elif LOCK_VERSION == 3
-
-static const pnqr_s16 NUM_ERROR_CORRECTION_CODEWORDS[4] = {
-    26, 15, 44, 36
-};
-
-static const pnqr_s8 NUM_ERROR_CORRECTION_BLOCKS[4] = {
-    1, 1, 2, 2
-};
-
-static const pnqr_u16 NUM_RAW_DATA_MODULES = 567;
-
-#else
-
-#error Unsupported LOCK_VERSION (add it...)
-
-#endif
-
-
-/*
-static int pnqr_abs(int value) {
-    if (value < 0) { return -value; }
-    return value;
-}
-*/
-
-
-
-static pnqr_s8 getAlphanumeric(char c) {
-    
-    if (c >= '0' && c <= '9') { return (c - '0'); }
-    if (c >= 'A' && c <= 'Z') { return (c - 'A' + 10); }
-    
-    switch (c) {
-        case ' ': return 36;
-        case '$': return 37;
-        case '%': return 38;
-        case '*': return 39;
-        case '+': return 40;
-        case '-': return 41;
-        case '.': return 42;
-        case '/': return 43;
-        case ':': return 44;
+static void nq_memmove(void *d, const void *s, size_t n) {
+    unsigned char *dp = (unsigned char *)d;
+    const unsigned char *sp = (const unsigned char *)s;
+    if (dp == sp) return;
+    if (dp < sp) {
+        while (n--) *dp++ = *sp++;
+    } else {
+        dp += n;
+        sp += n;
+        while (n--) *--dp = *--sp;
     }
-    
+}
+static long nq_labs(long v) { return v < 0 ? -v : v; }
+static int nq_abs(int v) { return v < 0 ? -v : v; }
+
+// ---- таблицы ECC (Project Nayuki, qrcodegen.c) ----
+static const pnqr_s8 NQ_ECC_CODEWORDS_PER_BLOCK[4][41] = {
+    {-1,  7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30},  // Low
+    {-1, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28},  // Medium
+    {-1, 13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30},  // Quartile
+    {-1, 17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30},  // High
+};
+
+static const pnqr_s8 NQ_NUM_ERROR_CORRECTION_BLOCKS[4][41] = {
+    {-1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4,  4,  4,  4,  4,  6,  6,  6,  6,  7,  8,  8,  9,  9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25},  // Low
+    {-1, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5,  5,  8,  9,  9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49},  // Medium
+    {-1, 1, 1, 2, 2, 4, 4, 6, 6, 8, 8,  8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68},  // Quartile
+    {-1, 1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81},  // High
+};
+
+static const int NQ_PENALTY_N1 =  3;
+static const int NQ_PENALTY_N2 =  3;
+static const int NQ_PENALTY_N3 = 40;
+static const int NQ_PENALTY_N4 = 10;
+
+static const char NQ_ALPHANUMERIC_CHARSET[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+
+static int nq_alnumIndex(char c) {
+    for (int i = 0; NQ_ALPHANUMERIC_CHARSET[i] != 0; i++) {
+        if (NQ_ALPHANUMERIC_CHARSET[i] == c) return i;
+    }
     return -1;
 }
 
-static pnqr_u8 isAlphanumeric(const char *text, pnqr_u16 length) {
-    while (length != 0) {
-        if (getAlphanumeric(text[--length]) == -1) { return 0; }
+static int nq_isNumeric(const char *text) {
+    for (; *text != 0; text++) {
+        if (*text < '0' || *text > '9') return 0;
     }
     return 1;
 }
 
-
-static pnqr_u8 isNumeric(const char *text, pnqr_u16 length) {
-    while (length != 0) {
-        char c = text[--length];
-        if (c < '0' || c > '9') { return 0; }
+static int nq_isAlphanumeric(const char *text) {
+    for (; *text != 0; text++) {
+        if (nq_alnumIndex(*text) < 0) return 0;
     }
     return 1;
 }
 
+// ---- низкоуровневые функции кодирования ----
+static void nq_appendBitsToBuffer(unsigned int val, int numBits, pnqr_u8 buffer[], int *bitLen) {
+    for (int i = numBits - 1; i >= 0; i--, (*bitLen)++)
+        buffer[*bitLen >> 3] |= (pnqr_u8)(((val >> i) & 1) << (7 - (*bitLen & 7)));
+}
 
-
-// We store the following tightly packed (less 8) in modeInfo
-//               <=9  <=26  <= 40
-// NUMERIC      ( 10,   12,    14);
-// ALPHANUMERIC (  9,   11,    13);
-// BYTE         (  8,   16,    16);
-static char getModeBits(pnqr_u8 version, pnqr_u8 mode) {
-    // Note: We use 15 instead of 16; since 15 doesn't exist and we cannot store 16 (8 + 8) in 3 bits
-    // hex(int("".join(reversed([('00' + bin(x - 8)[2:])[-3:] for x in [10, 9, 8, 12, 11, 15, 14, 13, 15]])), 2))
-    unsigned int modeInfo = 0x7bbb80a;
-    
-#if LOCK_VERSION == 0 || LOCK_VERSION > 9
-    if (version > 9) { modeInfo >>= 9; }
-#endif
-    
-#if LOCK_VERSION == 0 || LOCK_VERSION > 26
-    if (version > 26) { modeInfo >>= 9; }
-#endif
-    
-    char result = 8 + ((modeInfo >> (3 * mode)) & 0x07);
-    if (result == 15) { result = 16; }
-    
+static int nq_getNumRawDataModules(int ver) {
+    int result = (16 * ver + 128) * ver + 64;
+    if (ver >= 2) {
+        int numAlign = ver / 7 + 2;
+        result -= (25 * numAlign - 10) * numAlign - 55;
+        if (ver >= 7) result -= 36;
+    }
     return result;
 }
 
+static int nq_getNumDataCodewords(int version, int ecl) {
+    return nq_getNumRawDataModules(version) / 8
+        - NQ_ECC_CODEWORDS_PER_BLOCK[ecl][version]
+        * NQ_NUM_ERROR_CORRECTION_BLOCKS[ecl][version];
+}
 
+static const pnqr_u8 NQ_GF_EXP[512] = {
+    0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1D, 0x3A, 0x74, 0xE8, 0xCD, 0x87, 0x13, 0x26,
+    0x4C, 0x98, 0x2D, 0x5A, 0xB4, 0x75, 0xEA, 0xC9, 0x8F, 0x03, 0x06, 0x0C, 0x18, 0x30, 0x60, 0xC0,
+    0x9D, 0x27, 0x4E, 0x9C, 0x25, 0x4A, 0x94, 0x35, 0x6A, 0xD4, 0xB5, 0x77, 0xEE, 0xC1, 0x9F, 0x23,
+    0x46, 0x8C, 0x05, 0x0A, 0x14, 0x28, 0x50, 0xA0, 0x5D, 0xBA, 0x69, 0xD2, 0xB9, 0x6F, 0xDE, 0xA1,
+    0x5F, 0xBE, 0x61, 0xC2, 0x99, 0x2F, 0x5E, 0xBC, 0x65, 0xCA, 0x89, 0x0F, 0x1E, 0x3C, 0x78, 0xF0,
+    0xFD, 0xE7, 0xD3, 0xBB, 0x6B, 0xD6, 0xB1, 0x7F, 0xFE, 0xE1, 0xDF, 0xA3, 0x5B, 0xB6, 0x71, 0xE2,
+    0xD9, 0xAF, 0x43, 0x86, 0x11, 0x22, 0x44, 0x88, 0x0D, 0x1A, 0x34, 0x68, 0xD0, 0xBD, 0x67, 0xCE,
+    0x81, 0x1F, 0x3E, 0x7C, 0xF8, 0xED, 0xC7, 0x93, 0x3B, 0x76, 0xEC, 0xC5, 0x97, 0x33, 0x66, 0xCC,
+    0x85, 0x17, 0x2E, 0x5C, 0xB8, 0x6D, 0xDA, 0xA9, 0x4F, 0x9E, 0x21, 0x42, 0x84, 0x15, 0x2A, 0x54,
+    0xA8, 0x4D, 0x9A, 0x29, 0x52, 0xA4, 0x55, 0xAA, 0x49, 0x92, 0x39, 0x72, 0xE4, 0xD5, 0xB7, 0x73,
+    0xE6, 0xD1, 0xBF, 0x63, 0xC6, 0x91, 0x3F, 0x7E, 0xFC, 0xE5, 0xD7, 0xB3, 0x7B, 0xF6, 0xF1, 0xFF,
+    0xE3, 0xDB, 0xAB, 0x4B, 0x96, 0x31, 0x62, 0xC4, 0x95, 0x37, 0x6E, 0xDC, 0xA5, 0x57, 0xAE, 0x41,
+    0x82, 0x19, 0x32, 0x64, 0xC8, 0x8D, 0x07, 0x0E, 0x1C, 0x38, 0x70, 0xE0, 0xDD, 0xA7, 0x53, 0xA6,
+    0x51, 0xA2, 0x59, 0xB2, 0x79, 0xF2, 0xF9, 0xEF, 0xC3, 0x9B, 0x2B, 0x56, 0xAC, 0x45, 0x8A, 0x09,
+    0x12, 0x24, 0x48, 0x90, 0x3D, 0x7A, 0xF4, 0xF5, 0xF7, 0xF3, 0xFB, 0xEB, 0xCB, 0x8B, 0x0B, 0x16,
+    0x2C, 0x58, 0xB0, 0x7D, 0xFA, 0xE9, 0xCF, 0x83, 0x1B, 0x36, 0x6C, 0xD8, 0xAD, 0x47, 0x8E, 0x01,
+    0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1D, 0x3A, 0x74, 0xE8, 0xCD, 0x87, 0x13, 0x26, 0x4C,
+    0x98, 0x2D, 0x5A, 0xB4, 0x75, 0xEA, 0xC9, 0x8F, 0x03, 0x06, 0x0C, 0x18, 0x30, 0x60, 0xC0, 0x9D,
+    0x27, 0x4E, 0x9C, 0x25, 0x4A, 0x94, 0x35, 0x6A, 0xD4, 0xB5, 0x77, 0xEE, 0xC1, 0x9F, 0x23, 0x46,
+    0x8C, 0x05, 0x0A, 0x14, 0x28, 0x50, 0xA0, 0x5D, 0xBA, 0x69, 0xD2, 0xB9, 0x6F, 0xDE, 0xA1, 0x5F,
+    0xBE, 0x61, 0xC2, 0x99, 0x2F, 0x5E, 0xBC, 0x65, 0xCA, 0x89, 0x0F, 0x1E, 0x3C, 0x78, 0xF0, 0xFD,
+    0xE7, 0xD3, 0xBB, 0x6B, 0xD6, 0xB1, 0x7F, 0xFE, 0xE1, 0xDF, 0xA3, 0x5B, 0xB6, 0x71, 0xE2, 0xD9,
+    0xAF, 0x43, 0x86, 0x11, 0x22, 0x44, 0x88, 0x0D, 0x1A, 0x34, 0x68, 0xD0, 0xBD, 0x67, 0xCE, 0x81,
+    0x1F, 0x3E, 0x7C, 0xF8, 0xED, 0xC7, 0x93, 0x3B, 0x76, 0xEC, 0xC5, 0x97, 0x33, 0x66, 0xCC, 0x85,
+    0x17, 0x2E, 0x5C, 0xB8, 0x6D, 0xDA, 0xA9, 0x4F, 0x9E, 0x21, 0x42, 0x84, 0x15, 0x2A, 0x54, 0xA8,
+    0x4D, 0x9A, 0x29, 0x52, 0xA4, 0x55, 0xAA, 0x49, 0x92, 0x39, 0x72, 0xE4, 0xD5, 0xB7, 0x73, 0xE6,
+    0xD1, 0xBF, 0x63, 0xC6, 0x91, 0x3F, 0x7E, 0xFC, 0xE5, 0xD7, 0xB3, 0x7B, 0xF6, 0xF1, 0xFF, 0xE3,
+    0xDB, 0xAB, 0x4B, 0x96, 0x31, 0x62, 0xC4, 0x95, 0x37, 0x6E, 0xDC, 0xA5, 0x57, 0xAE, 0x41, 0x82,
+    0x19, 0x32, 0x64, 0xC8, 0x8D, 0x07, 0x0E, 0x1C, 0x38, 0x70, 0xE0, 0xDD, 0xA7, 0x53, 0xA6, 0x51,
+    0xA2, 0x59, 0xB2, 0x79, 0xF2, 0xF9, 0xEF, 0xC3, 0x9B, 0x2B, 0x56, 0xAC, 0x45, 0x8A, 0x09, 0x12,
+    0x24, 0x48, 0x90, 0x3D, 0x7A, 0xF4, 0xF5, 0xF7, 0xF3, 0xFB, 0xEB, 0xCB, 0x8B, 0x0B, 0x16, 0x2C,
+    0x58, 0xB0, 0x7D, 0xFA, 0xE9, 0xCF, 0x83, 0x1B, 0x36, 0x6C, 0xD8, 0xAD, 0x47, 0x8E, 0x01, 0x02
+};
+static const pnqr_u8 NQ_GF_LOG[256] = {
+      0,   0,   1,  25,   2,  50,  26, 198,   3, 223,  51, 238,  27, 104, 199,  75,
+      4, 100, 224,  14,  52, 141, 239, 129,  28, 193, 105, 248, 200,   8,  76, 113,
+      5, 138, 101,  47, 225,  36,  15,  33,  53, 147, 142, 218, 240,  18, 130,  69,
+     29, 181, 194, 125, 106,  39, 249, 185, 201, 154,   9, 120,  77, 228, 114, 166,
+      6, 191, 139,  98, 102, 221,  48, 253, 226, 152,  37, 179,  16, 145,  34, 136,
+     54, 208, 148, 206, 143, 150, 219, 189, 241, 210,  19,  92, 131,  56,  70,  64,
+     30,  66, 182, 163, 195,  72, 126, 110, 107,  58,  40,  84, 250, 133, 186,  61,
+    202,  94, 155, 159,  10,  21, 121,  43,  78, 212, 229, 172, 115, 243, 167,  87,
+      7, 112, 192, 247, 140, 128,  99,  13, 103,  74, 222, 237,  49, 197, 254,  24,
+    227, 165, 153, 119,  38, 184, 180, 124,  17,  68, 146, 217,  35,  32, 137,  46,
+     55,  63, 209,  91, 149, 188, 207, 205, 144, 135, 151, 178, 220, 252, 190,  97,
+    242,  86, 211, 171,  20,  42,  93, 158, 132,  60,  57,  83,  71, 109,  65, 162,
+     31,  45,  67, 216, 183, 123, 164, 118, 196,  23,  73, 236, 127,  12, 111, 246,
+    108, 161,  59,  82,  41, 157,  85, 170, 251,  96, 134, 177, 187, 204,  62,  90,
+    203,  89,  95, 176, 156, 169, 160,  81,  11, 245,  22, 235, 122, 117,  44, 215,
+     79, 174, 213, 233, 230, 231, 173, 232, 116, 214, 244, 234, 168,  80,  88, 175
+};
+static pnqr_u8 nq_reedSolomonMultiply(pnqr_u8 x, pnqr_u8 y) {
+    // GF(2^8) multiplication with primitive polynomial 0x11D via exp/log tables.
+    if (x == 0 || y == 0) return 0;
+    return NQ_GF_EXP[(int)NQ_GF_LOG[x] + (int)NQ_GF_LOG[y]];
+}
 
-typedef struct BitBucket {
-    pnqr_u32 bitOffsetOrWidth;
-    pnqr_u16 capacityBytes;
-    pnqr_u8 *data;
-} BitBucket;
-
-/*
-void bb_dump(BitBucket *bitBuffer) {
-    printf("Buffer: ");
-    for (pnqr_u32 i = 0; i < bitBuffer->capacityBytes; i++) {
-        printf("%02x", bitBuffer->data[i]);
-        if ((i % 4) == 3) { printf(" "); }
+static void nq_reedSolomonComputeDivisor(int degree, pnqr_u8 result[]) {
+    pnqr_memset(result, 0, (size_t)degree);
+    result[degree - 1] = 1;
+    pnqr_u8 root = 1;
+    for (int i = 0; i < degree; i++) {
+        for (int j = 0; j < degree; j++) {
+            result[j] = nq_reedSolomonMultiply(result[j], root);
+            if (j + 1 < degree) result[j] ^= result[j + 1];
+        }
+        root = nq_reedSolomonMultiply(root, 0x02);
     }
-    printf("\n");
-}
-*/
-
-static pnqr_u16 bb_getGridSizeBytes(pnqr_u8 size) {
-    return (((size * size) + 7) / 8);
 }
 
-static pnqr_u16 bb_getBufferSizeBytes(pnqr_u32 bits) {
-    return ((bits + 7) / 8);
-}
-
-static void bb_initBuffer(BitBucket *bitBuffer, pnqr_u8 *data, pnqr_s32 capacityBytes) {
-    bitBuffer->bitOffsetOrWidth = 0;
-    bitBuffer->capacityBytes = capacityBytes;
-    bitBuffer->data = data;
-    
-    pnqr_memset(data, 0, bitBuffer->capacityBytes);
-}
-
-static void bb_initGrid(BitBucket *bitGrid, pnqr_u8 *data, pnqr_u8 size) {
-    bitGrid->bitOffsetOrWidth = size;
-    bitGrid->capacityBytes = bb_getGridSizeBytes(size);
-    bitGrid->data = data;
-
-    pnqr_memset(data, 0, bitGrid->capacityBytes);
-}
-
-static void bb_appendBits(BitBucket *bitBuffer, pnqr_u32 val, pnqr_u8 length) {
-    pnqr_u32 offset = bitBuffer->bitOffsetOrWidth;
-    for (pnqr_s8 i = length - 1; i >= 0; i--, offset++) {
-        bitBuffer->data[offset >> 3] |= ((val >> i) & 1) << (7 - (offset & 7));
-    }
-    bitBuffer->bitOffsetOrWidth = offset;
-}
-/*
-void bb_setBits(BitBucket *bitBuffer, pnqr_u32 val, int offset, pnqr_u8 length) {
-    for (pnqr_s8 i = length - 1; i >= 0; i--, offset++) {
-        bitBuffer->data[offset >> 3] |= ((val >> i) & 1) << (7 - (offset & 7));
-    }
-}
-*/
-static void bb_setBit(BitBucket *bitGrid, pnqr_u8 x, pnqr_u8 y, pnqr_u8 on) {
-    pnqr_u32 offset = y * bitGrid->bitOffsetOrWidth + x;
-    pnqr_u8 mask = 1 << (7 - (offset & 0x07));
-    if (on) {
-        bitGrid->data[offset >> 3] |= mask;
-    } else {
-        bitGrid->data[offset >> 3] &= ~mask;
+static void nq_reedSolomonComputeRemainder(const pnqr_u8 data[], int dataLen,
+        const pnqr_u8 generator[], int degree, pnqr_u8 result[]) {
+    pnqr_memset(result, 0, (size_t)degree);
+    for (int i = 0; i < dataLen; i++) {
+        pnqr_u8 factor = data[i] ^ result[0];
+        nq_memmove(&result[0], &result[1], (size_t)(degree - 1));
+        result[degree - 1] = 0;
+        for (int j = 0; j < degree; j++)
+            result[j] ^= nq_reedSolomonMultiply(generator[j], factor);
     }
 }
 
-static void bb_invertBit(BitBucket *bitGrid, pnqr_u8 x, pnqr_u8 y, pnqr_u8 invert) {
-    pnqr_u32 offset = y * bitGrid->bitOffsetOrWidth + x;
-    pnqr_u8 mask = 1 << (7 - (offset & 0x07));
-    pnqr_u8 on = ((bitGrid->data[offset >> 3] & (1 << (7 - (offset & 0x07)))) != 0);
-    if (on ^ invert) {
-        bitGrid->data[offset >> 3] |= mask;
-    } else {
-        bitGrid->data[offset >> 3] &= ~mask;
+static void nq_addEccAndInterleave(pnqr_u8 data[], int version, int ecl, pnqr_u8 result[]) {
+    int numBlocks = NQ_NUM_ERROR_CORRECTION_BLOCKS[ecl][version];
+    int blockEccLen = NQ_ECC_CODEWORDS_PER_BLOCK[ecl][version];
+    int rawCodewords = nq_getNumRawDataModules(version) / 8;
+    int dataLen = nq_getNumDataCodewords(version, ecl);
+    int numShortBlocks = numBlocks - rawCodewords % numBlocks;
+    int shortBlockDataLen = rawCodewords / numBlocks - blockEccLen;
+
+    pnqr_u8 rsdiv[NQ_REED_SOLOMON_DEGREE_MAX];
+    nq_reedSolomonComputeDivisor(blockEccLen, rsdiv);
+    const pnqr_u8 *dat = data;
+    for (int i = 0; i < numBlocks; i++) {
+        int datLen = shortBlockDataLen + (i < numShortBlocks ? 0 : 1);
+        pnqr_u8 *ecc = &data[dataLen];
+        nq_reedSolomonComputeRemainder(dat, datLen, rsdiv, blockEccLen, ecc);
+        for (int j = 0, k = i; j < datLen; j++, k += numBlocks) {
+            if (j == shortBlockDataLen) k -= numShortBlocks;
+            result[k] = dat[j];
+        }
+        for (int j = 0, k = dataLen + i; j < blockEccLen; j++, k += numBlocks)
+            result[k] = ecc[j];
+        dat += datLen;
     }
 }
 
-static pnqr_u8 bb_getBit(BitBucket *bitGrid, pnqr_u8 x, pnqr_u8 y) {
-    pnqr_u32 offset = y * bitGrid->bitOffsetOrWidth + x;
-    return (bitGrid->data[offset >> 3] & (1 << (7 - (offset & 0x07)))) != 0;
+// ---- отрисовка модулей ----
+static int nq_getSize(const pnqr_u8 qrcode[]) {
+    return qrcode[0];
 }
 
+static int nq_getBit(int x, int i) {
+    return ((x >> i) & 1) != 0;
+}
 
+static int nq_getModuleBounded(const pnqr_u8 qrcode[], int x, int y) {
+    int qrsize = qrcode[0];
+    int index = y * qrsize + x;
+    return nq_getBit(qrcode[(index >> 3) + 1], index & 7);
+}
 
-// XORs the data modules in this QR Code with the given mask pattern. Due to XOR's mathematical
-// properties, calling applyMask(m) twice with the same value is equivalent to no change at all.
-// This means it is possible to apply a mask, undo it, and try another mask. Note that a final
-// well-formed QR Code symbol needs exactly one mask applied (not zero, not two, etc.).
-static void applyMask(BitBucket *modules, BitBucket *isFunction, pnqr_u8 mask) {
-    pnqr_u8 size = modules->bitOffsetOrWidth;
-    
-    for (pnqr_u8 y = 0; y < size; y++) {
-        for (pnqr_u8 x = 0; x < size; x++) {
-            if (bb_getBit(isFunction, x, y)) { continue; }
-            
-            pnqr_u8 invert = 0;
+static void nq_setModuleBounded(pnqr_u8 qrcode[], int x, int y, int isDark) {
+    int qrsize = qrcode[0];
+    int index = y * qrsize + x;
+    int bitIndex = index & 7;
+    int byteIndex = (index >> 3) + 1;
+    if (isDark)
+        qrcode[byteIndex] |= (pnqr_u8)(1 << bitIndex);
+    else
+        qrcode[byteIndex] &= (pnqr_u8)((1 << bitIndex) ^ 0xFF);
+}
+
+static void nq_setModuleUnbounded(pnqr_u8 qrcode[], int x, int y, int isDark) {
+    int qrsize = qrcode[0];
+    if (0 <= x && x < qrsize && 0 <= y && y < qrsize)
+        nq_setModuleBounded(qrcode, x, y, isDark);
+}
+
+static int nq_getAlignmentPatternPositions(int version, pnqr_u8 result[7]) {
+    if (version == 1) return 0;
+    int numAlign = version / 7 + 2;
+    int step = (version * 8 + numAlign * 3 + 5) / (numAlign * 4 - 4) * 2;
+    for (int i = numAlign - 1, pos = version * 4 + 10; i >= 1; i--, pos -= step)
+        result[i] = (pnqr_u8)pos;
+    result[0] = 6;
+    return numAlign;
+}
+
+static void nq_fillRectangle(int left, int top, int width, int height, pnqr_u8 qrcode[]) {
+    for (int dy = 0; dy < height; dy++) {
+        for (int dx = 0; dx < width; dx++)
+            nq_setModuleBounded(qrcode, left + dx, top + dy, 1);
+    }
+}
+
+static void nq_initializeFunctionModules(int version, pnqr_u8 qrcode[]) {
+    int qrsize = version * 4 + 17;
+    pnqr_memset(qrcode, 0, (size_t)((qrsize * qrsize + 7) / 8 + 1));
+    qrcode[0] = (pnqr_u8)qrsize;
+
+    nq_fillRectangle(6, 0, 1, qrsize, qrcode);
+    nq_fillRectangle(0, 6, qrsize, 1, qrcode);
+    nq_fillRectangle(0, 0, 9, 9, qrcode);
+    nq_fillRectangle(qrsize - 8, 0, 8, 9, qrcode);
+    nq_fillRectangle(0, qrsize - 8, 9, 8, qrcode);
+
+    pnqr_u8 alignPatPos[7];
+    int numAlign = nq_getAlignmentPatternPositions(version, alignPatPos);
+    for (int i = 0; i < numAlign; i++) {
+        for (int j = 0; j < numAlign; j++) {
+            if (!((i == 0 && j == 0) || (i == 0 && j == numAlign - 1) || (i == numAlign - 1 && j == 0)))
+                nq_fillRectangle(alignPatPos[i] - 2, alignPatPos[j] - 2, 5, 5, qrcode);
+        }
+    }
+
+    if (version >= 7) {
+        nq_fillRectangle(qrsize - 11, 0, 3, 6, qrcode);
+        nq_fillRectangle(0, qrsize - 11, 6, 3, qrcode);
+    }
+}
+
+static void nq_drawLightFunctionModules(pnqr_u8 qrcode[], int version) {
+    int qrsize = nq_getSize(qrcode);
+    for (int i = 7; i < qrsize - 7; i += 2) {
+        nq_setModuleBounded(qrcode, 6, i, 0);
+        nq_setModuleBounded(qrcode, i, 6, 0);
+    }
+
+    for (int dy = -4; dy <= 4; dy++) {
+        for (int dx = -4; dx <= 4; dx++) {
+            int dist = nq_abs(dx);
+            if (nq_abs(dy) > dist) dist = nq_abs(dy);
+            if (dist == 2 || dist == 4) {
+                nq_setModuleUnbounded(qrcode, 3 + dx, 3 + dy, 0);
+                nq_setModuleUnbounded(qrcode, qrsize - 4 + dx, 3 + dy, 0);
+                nq_setModuleUnbounded(qrcode, 3 + dx, qrsize - 4 + dy, 0);
+            }
+        }
+    }
+
+    pnqr_u8 alignPatPos[7];
+    int numAlign = nq_getAlignmentPatternPositions(version, alignPatPos);
+    for (int i = 0; i < numAlign; i++) {
+        for (int j = 0; j < numAlign; j++) {
+            if ((i == 0 && j == 0) || (i == 0 && j == numAlign - 1) || (i == numAlign - 1 && j == 0))
+                continue;
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++)
+                    nq_setModuleBounded(qrcode, alignPatPos[i] + dx, alignPatPos[j] + dy, dx == 0 && dy == 0);
+            }
+        }
+    }
+
+    if (version >= 7) {
+        int rem = version;
+        for (int i = 0; i < 12; i++)
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25);
+        long bits = (long)version << 12 | rem;
+        for (int i = 0; i < 6; i++) {
+            for (int j = 0; j < 3; j++) {
+                int k = qrsize - 11 + j;
+                nq_setModuleBounded(qrcode, k, i, (bits & 1) != 0);
+                nq_setModuleBounded(qrcode, i, k, (bits & 1) != 0);
+                bits >>= 1;
+            }
+        }
+    }
+}
+
+static void nq_drawFormatBits(int ecl, int mask, pnqr_u8 qrcode[]) {
+    static const int table[] = {1, 0, 3, 2};
+    int data = table[ecl] << 3 | mask;
+    int rem = data;
+    for (int i = 0; i < 10; i++)
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+    int bits = (data << 10 | rem) ^ 0x5412;
+
+    for (int i = 0; i <= 5; i++)
+        nq_setModuleBounded(qrcode, 8, i, nq_getBit(bits, i));
+    nq_setModuleBounded(qrcode, 8, 7, nq_getBit(bits, 6));
+    nq_setModuleBounded(qrcode, 8, 8, nq_getBit(bits, 7));
+    nq_setModuleBounded(qrcode, 7, 8, nq_getBit(bits, 8));
+    for (int i = 9; i < 15; i++)
+        nq_setModuleBounded(qrcode, 14 - i, 8, nq_getBit(bits, i));
+
+    int qrsize = nq_getSize(qrcode);
+    for (int i = 0; i < 8; i++)
+        nq_setModuleBounded(qrcode, qrsize - 1 - i, 8, nq_getBit(bits, i));
+    for (int i = 8; i < 15; i++)
+        nq_setModuleBounded(qrcode, 8, qrsize - 15 + i, nq_getBit(bits, i));
+    nq_setModuleBounded(qrcode, 8, qrsize - 8, 1);
+}
+
+static void nq_drawCodewords(const pnqr_u8 data[], int dataLen, pnqr_u8 qrcode[]) {
+    int qrsize = nq_getSize(qrcode);
+    int i = 0;
+    for (int right = qrsize - 1; right >= 1; right -= 2) {
+        if (right == 6) right = 5;
+        for (int vert = 0; vert < qrsize; vert++) {
+            for (int j = 0; j < 2; j++) {
+                int x = right - j;
+                int upward = ((right + 1) & 2) == 0;
+                int y = upward ? qrsize - 1 - vert : vert;
+                if (!nq_getModuleBounded(qrcode, x, y) && i < dataLen * 8) {
+                    int dark = nq_getBit(data[i >> 3], 7 - (i & 7));
+                    nq_setModuleBounded(qrcode, x, y, dark);
+                    i++;
+                }
+            }
+        }
+    }
+}
+
+static void nq_applyMask(const pnqr_u8 functionModules[], pnqr_u8 qrcode[], int mask) {
+    int qrsize = nq_getSize(qrcode);
+    for (int y = 0; y < qrsize; y++) {
+        for (int x = 0; x < qrsize; x++) {
+            if (nq_getModuleBounded(functionModules, x, y)) continue;
+            int invert;
             switch (mask) {
                 case 0:  invert = (x + y) % 2 == 0;                    break;
                 case 1:  invert = y % 2 == 0;                          break;
@@ -2443,603 +2887,774 @@ static void applyMask(BitBucket *modules, BitBucket *isFunction, pnqr_u8 mask) {
                 case 5:  invert = x * y % 2 + x * y % 3 == 0;          break;
                 case 6:  invert = (x * y % 2 + x * y % 3) % 2 == 0;    break;
                 case 7:  invert = ((x + y) % 2 + x * y % 3) % 2 == 0;  break;
+                default: return;
             }
-            bb_invertBit(modules, x, y, invert);
+            int val = nq_getModuleBounded(qrcode, x, y);
+            nq_setModuleBounded(qrcode, x, y, val ^ invert);
         }
     }
 }
 
-static void setFunctionModule(BitBucket *modules, BitBucket *isFunction, pnqr_u8 x, pnqr_u8 y, pnqr_u8 on) {
-    bb_setBit(modules, x, y, on);
-    bb_setBit(isFunction, x, y, 1);
+static int nq_finderPenaltyCountPatterns(const int runHistory[7]) {
+    int n = runHistory[1];
+    int core = n > 0 && runHistory[2] == n && runHistory[3] == n * 3 &&
+               runHistory[4] == n && runHistory[5] == n;
+    return (core && runHistory[0] >= n * 4 && runHistory[6] >= n ? 1 : 0)
+         + (core && runHistory[6] >= n * 4 && runHistory[0] >= n ? 1 : 0);
 }
 
-// Draws a 9*9 finder pattern including the border separator, with the center module at (x, y).
-static void drawFinderPattern(BitBucket *modules, BitBucket *isFunction, pnqr_u8 x, pnqr_u8 y) {
-    pnqr_u8 size = modules->bitOffsetOrWidth;
-
-    for (pnqr_s8 i = -4; i <= 4; i++) {
-        for (pnqr_s8 j = -4; j <= 4; j++) {
-            pnqr_u8 dist = pnqr_max(pnqr_abs(i), pnqr_abs(j));  // Chebyshev/infinity norm
-            pnqr_s16 xx = x + j, yy = y + i;
-            if (0 <= xx && xx < size && 0 <= yy && yy < size) {
-                setFunctionModule(modules, isFunction, xx, yy, dist != 2 && dist != 4);
-            }
-        }
-    }
+static void nq_finderPenaltyAddHistory(int currentRunLength, int runHistory[7], int qrsize) {
+    if (runHistory[0] == 0)
+        currentRunLength += qrsize;
+    nq_memmove(&runHistory[1], &runHistory[0], 6 * sizeof(runHistory[0]));
+    runHistory[0] = currentRunLength;
 }
 
-// Draws a 5*5 alignment pattern, with the center module at (x, y).
-static void drawAlignmentPattern(BitBucket *modules, BitBucket *isFunction, pnqr_u8 x, pnqr_u8 y) {
-    for (pnqr_s8 i = -2; i <= 2; i++) {
-        for (pnqr_s8 j = -2; j <= 2; j++) {
-            setFunctionModule(modules, isFunction, x + j, y + i, pnqr_max(pnqr_abs(i), pnqr_abs(j)) != 1);
-        }
+static int nq_finderPenaltyTerminateAndCount(int currentRunColor, int currentRunLength,
+        int runHistory[7], int qrsize) {
+    if (currentRunColor) {
+        nq_finderPenaltyAddHistory(currentRunLength, runHistory, qrsize);
+        currentRunLength = 0;
     }
+    currentRunLength += qrsize;
+    nq_finderPenaltyAddHistory(currentRunLength, runHistory, qrsize);
+    return nq_finderPenaltyCountPatterns(runHistory);
 }
 
-// Draws two copies of the format bits (with its own error correction code)
-// based on the given mask and this object's error correction level field.
-static void drawFormatBits(BitBucket *modules, BitBucket *isFunction, pnqr_u8 ecc, pnqr_u8 mask) {
-    
-    pnqr_u8 size = modules->bitOffsetOrWidth;
+// ---- Быстрый скоринг масок для QR до 32 модулей (версии 1..3) ----
+// Маски периодичны по x и y с периодом 6; бит x = инверсия модуля (x, y).
+static const pnqr_u32 NQ_MASK32[8][12] = {
+    {
+        0x55555555u, 0xAAAAAAAAu, 0x55555555u, 0xAAAAAAAAu,
+        0x55555555u, 0xAAAAAAAAu, 0x55555555u, 0xAAAAAAAAu,
+        0x55555555u, 0xAAAAAAAAu, 0x55555555u, 0xAAAAAAAAu
+    },
+    {
+        0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu, 0x00000000u,
+        0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu, 0x00000000u,
+        0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu, 0x00000000u
+    },
+    {
+        0x49249249u, 0x49249249u, 0x49249249u, 0x49249249u,
+        0x49249249u, 0x49249249u, 0x49249249u, 0x49249249u,
+        0x49249249u, 0x49249249u, 0x49249249u, 0x49249249u
+    },
+    {
+        0x49249249u, 0x24924924u, 0x92492492u, 0x49249249u,
+        0x24924924u, 0x92492492u, 0x49249249u, 0x24924924u,
+        0x92492492u, 0x49249249u, 0x24924924u, 0x92492492u
+    },
+    {
+        0xC71C71C7u, 0xC71C71C7u, 0x38E38E38u, 0x38E38E38u,
+        0xC71C71C7u, 0xC71C71C7u, 0x38E38E38u, 0x38E38E38u,
+        0xC71C71C7u, 0xC71C71C7u, 0x38E38E38u, 0x38E38E38u
+    },
+    {
+        0xFFFFFFFFu, 0x41041041u, 0x49249249u, 0x55555555u,
+        0x49249249u, 0x41041041u, 0xFFFFFFFFu, 0x41041041u,
+        0x49249249u, 0x55555555u, 0x49249249u, 0x41041041u
+    },
+    {
+        0xFFFFFFFFu, 0xC71C71C7u, 0xDB6DB6DBu, 0x55555555u,
+        0x6DB6DB6Du, 0x71C71C71u, 0xFFFFFFFFu, 0xC71C71C7u,
+        0xDB6DB6DBu, 0x55555555u, 0x6DB6DB6Du, 0x71C71C71u
+    },
+    {
+        0x55555555u, 0x38E38E38u, 0x71C71C71u, 0xAAAAAAAAu,
+        0xC71C71C7u, 0x8E38E38Eu, 0x55555555u, 0x38E38E38u,
+        0x71C71C71u, 0xAAAAAAAAu, 0xC71C71C7u, 0x8E38E38Eu
+    }
+};
 
-    // Calculate error correction code and pack bits
-    pnqr_u32 data = ecc << 3 | mask;  // errCorrLvl is uint2, mask is uint3
-    pnqr_u32 rem = data;
-    for (int i = 0; i < 10; i++) {
-        rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+static const pnqr_u64 NQ_MASK64[8][12] = {
+    {
+        0x5555555555555555ULL, 0xAAAAAAAAAAAAAAAAULL, 0x5555555555555555ULL, 0xAAAAAAAAAAAAAAAAULL,
+        0x5555555555555555ULL, 0xAAAAAAAAAAAAAAAAULL, 0x5555555555555555ULL, 0xAAAAAAAAAAAAAAAAULL,
+        0x5555555555555555ULL, 0xAAAAAAAAAAAAAAAAULL, 0x5555555555555555ULL, 0xAAAAAAAAAAAAAAAAULL
+    },
+    {
+        0xFFFFFFFFFFFFFFFFULL, 0x0000000000000000ULL, 0xFFFFFFFFFFFFFFFFULL, 0x0000000000000000ULL,
+        0xFFFFFFFFFFFFFFFFULL, 0x0000000000000000ULL, 0xFFFFFFFFFFFFFFFFULL, 0x0000000000000000ULL,
+        0xFFFFFFFFFFFFFFFFULL, 0x0000000000000000ULL, 0xFFFFFFFFFFFFFFFFULL, 0x0000000000000000ULL
+    },
+    {
+        0x9249249249249249ULL, 0x9249249249249249ULL, 0x9249249249249249ULL, 0x9249249249249249ULL,
+        0x9249249249249249ULL, 0x9249249249249249ULL, 0x9249249249249249ULL, 0x9249249249249249ULL,
+        0x9249249249249249ULL, 0x9249249249249249ULL, 0x9249249249249249ULL, 0x9249249249249249ULL
+    },
+    {
+        0x9249249249249249ULL, 0x4924924924924924ULL, 0x2492492492492492ULL, 0x9249249249249249ULL,
+        0x4924924924924924ULL, 0x2492492492492492ULL, 0x9249249249249249ULL, 0x4924924924924924ULL,
+        0x2492492492492492ULL, 0x9249249249249249ULL, 0x4924924924924924ULL, 0x2492492492492492ULL
+    },
+    {
+        0x71C71C71C71C71C7ULL, 0x71C71C71C71C71C7ULL, 0x8E38E38E38E38E38ULL, 0x8E38E38E38E38E38ULL,
+        0x71C71C71C71C71C7ULL, 0x71C71C71C71C71C7ULL, 0x8E38E38E38E38E38ULL, 0x8E38E38E38E38E38ULL,
+        0x71C71C71C71C71C7ULL, 0x71C71C71C71C71C7ULL, 0x8E38E38E38E38E38ULL, 0x8E38E38E38E38E38ULL
+    },
+    {
+        0xFFFFFFFFFFFFFFFFULL, 0x1041041041041041ULL, 0x9249249249249249ULL, 0x5555555555555555ULL,
+        0x9249249249249249ULL, 0x1041041041041041ULL, 0xFFFFFFFFFFFFFFFFULL, 0x1041041041041041ULL,
+        0x9249249249249249ULL, 0x5555555555555555ULL, 0x9249249249249249ULL, 0x1041041041041041ULL
+    },
+    {
+        0xFFFFFFFFFFFFFFFFULL, 0x71C71C71C71C71C7ULL, 0xB6DB6DB6DB6DB6DBULL, 0x5555555555555555ULL,
+        0xDB6DB6DB6DB6DB6DULL, 0x1C71C71C71C71C71ULL, 0xFFFFFFFFFFFFFFFFULL, 0x71C71C71C71C71C7ULL,
+        0xB6DB6DB6DB6DB6DBULL, 0x5555555555555555ULL, 0xDB6DB6DB6DB6DB6DULL, 0x1C71C71C71C71C71ULL
+    },
+    {
+        0x5555555555555555ULL, 0x8E38E38E38E38E38ULL, 0x1C71C71C71C71C71ULL, 0xAAAAAAAAAAAAAAAAULL,
+        0x71C71C71C71C71C7ULL, 0xE38E38E38E38E38EULL, 0x5555555555555555ULL, 0x8E38E38E38E38E38ULL,
+        0x1C71C71C71C71C71ULL, 0xAAAAAAAAAAAAAAAAULL, 0x71C71C71C71C71C7ULL, 0xE38E38E38E38E38EULL
     }
-    
-    data = data << 10 | rem;
-    data ^= 0x5412;  // uint15
-    
-    // Draw first copy
-    for (pnqr_u8 i = 0; i <= 5; i++) {
-        setFunctionModule(modules, isFunction, 8, i, ((data >> i) & 1) != 0);
-    }
-    
-    setFunctionModule(modules, isFunction, 8, 7, ((data >> 6) & 1) != 0);
-    setFunctionModule(modules, isFunction, 8, 8, ((data >> 7) & 1) != 0);
-    setFunctionModule(modules, isFunction, 7, 8, ((data >> 8) & 1) != 0);
-    
-    for (pnqr_s8 i = 9; i < 15; i++) {
-        setFunctionModule(modules, isFunction, 14 - i, 8, ((data >> i) & 1) != 0);
-    }
-    
-    // Draw second copy
-    for (pnqr_s8 i = 0; i <= 7; i++) {
-        setFunctionModule(modules, isFunction, size - 1 - i, 8, ((data >> i) & 1) != 0);
-    }
-    
-    for (pnqr_s8 i = 8; i < 15; i++) {
-        setFunctionModule(modules, isFunction, 8, size - 15 + i, ((data >> i) & 1) != 0);
-    }
-    
-    setFunctionModule(modules, isFunction, 8, size - 8, 1);
+};
+
+static int nq_popcount32(pnqr_u32 x) {
+    x = x - ((x >> 1) & 0x55555555u);
+    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+    x = (x + (x >> 4)) & 0x0F0F0F0Fu;
+    return (int)((x * 0x01010101u) >> 24);
 }
 
-
-// Draws two copies of the version bits (with its own error correction code),
-// based on this object's version field (which only has an effect for 7 <= version <= 40).
-static void drawVersion(BitBucket *modules, BitBucket *isFunction, pnqr_u8 version) {
-    
-    pnqr_s8 size = modules->bitOffsetOrWidth;
-
-#if LOCK_VERSION != 0 && LOCK_VERSION < 7
-    return;
-    
-#else
-    if (version < 7) { return; }
-    
-    // Calculate error correction code and pack bits
-    pnqr_u32 rem = version;  // version is uint6, in the range [7, 40]
-    for (pnqr_u8 i = 0; i < 12; i++) {
-        rem = (rem << 1) ^ ((rem >> 11) * 0x1F25);
+// N3 (1:1:3:1:1 с 4 светлыми модулями по краям) через массив длин серий.
+// Точное совпадение с исходным run-history алгоритмом Nayuki, но без
+// сдвига истории на каждом переходе.
+static int nq_lineN3Bits(pnqr_u32 bits, int size, pnqr_u32 valid) {
+    int runs[72];
+    int nr = 0, p = 0, color = 0;
+    pnqr_u32 changes = (bits ^ (bits << 1)) & valid;
+    while (changes != 0) {
+        int x = __builtin_ctz(changes);
+        changes &= changes - 1;
+        runs[nr++] = x - p;
+        color ^= 1;
+        p = x;
     }
-    
-    pnqr_u32 data = version << 12 | rem;  // uint18
-    
-    // Draw two copies
-    for (pnqr_u8 i = 0; i < 18; i++) {
-        pnqr_u8 bit = ((data >> i) & 1) != 0;
-        pnqr_u8 a = size - 11 + i % 3, b = i / 3;
-        setFunctionModule(modules, isFunction, a, b, bit);
-        setFunctionModule(modules, isFunction, b, a, bit);
+    runs[nr++] = size - p;
+    if (color == 1) runs[nr++] = 0;   // виртуальная светлая серия в конце
+    if (nr < 7) return 0;             // нужно минимум 7 серий: L D L D L D L
+    runs[0] += size;                   // виртуальное светлое поле слева
+    runs[nr - 1] += size;              // и справа
+    int res = 0;
+    for (int k = 1; k + 5 < nr; k += 2) {
+        int n = runs[k];
+        if (runs[k + 1] == n && runs[k + 2] == n * 3 &&
+            runs[k + 3] == n && runs[k + 4] == n) {
+            int left = runs[k - 1], right = runs[k + 5];
+            res += (right >= n * 4 && left >= n) + (left >= n * 4 && right >= n);
+        }
     }
-    
-#endif
+    return res;
 }
 
-static void drawFunctionPatterns(BitBucket *modules, BitBucket *isFunction, pnqr_u8 version, pnqr_u8 ecc) {
-    
-    pnqr_u8 size = modules->bitOffsetOrWidth;
-
-    // Draw the horizontal and vertical timing patterns
-    for (pnqr_u8 i = 0; i < size; i++) {
-        setFunctionModule(modules, isFunction, 6, i, i % 2 == 0);
-        setFunctionModule(modules, isFunction, i, 6, i % 2 == 0);
-    }
-    
-    // Draw 3 finder patterns (all corners except bottom right; overwrites some timing modules)
-    drawFinderPattern(modules, isFunction, 3, 3);
-    drawFinderPattern(modules, isFunction, size - 4, 3);
-    drawFinderPattern(modules, isFunction, 3, size - 4);
-    
-#if LOCK_VERSION == 0 || LOCK_VERSION > 1
-
-    if (version > 1) {
-
-        // Draw the numerous alignment patterns
-        
-        pnqr_u8 alignCount = version / 7 + 2;
-        pnqr_u8 step;
-        if (version != 32) {
-            step = (version * 4 + alignCount * 2 + 1) / (2 * alignCount - 2) * 2;  // ceil((size - 13) / (2*numAlign - 2)) * 2
-        } else { // C-C-C-Combo breaker!
-            step = 26;
-        }
-        
-        pnqr_u8 alignPositionIndex = alignCount - 1;
-        pnqr_u8 alignPosition[alignCount];
-        
-        alignPosition[0] = 6;
-        
-        pnqr_u8 size = version * 4 + 17;
-        for (pnqr_u8 i = 0, pos = size - 7; i < alignCount - 1; i++, pos -= step) {
-            alignPosition[alignPositionIndex--] = pos;
-        }
-        
-        for (pnqr_u8 i = 0; i < alignCount; i++) {
-            for (pnqr_u8 j = 0; j < alignCount; j++) {
-                if ((i == 0 && j == 0) || (i == 0 && j == alignCount - 1) || (i == alignCount - 1 && j == 0)) {
-                    continue;  // Skip the three finder corners
-                } else {
-                    drawAlignmentPattern(modules, isFunction, alignPosition[i], alignPosition[j]);
-                }
-            }
-        }
-    }
-    
-#endif
-    
-    // Draw configuration data
-    drawFormatBits(modules, isFunction, ecc, 0);  // Dummy mask value; overwritten later in the constructor
-    drawVersion(modules, isFunction, version);
+static int nq_lineN1Bits(pnqr_u32 r, int size, pnqr_u32 valid) {
+    pnqr_u32 nr = (~r) & valid;
+    pnqr_u32 win = (size >= 5) ? ((1u << (size - 4)) - 1u) : 0u;
+    pnqr_u32 s1 = (r & (r >> 1) & (r >> 2) & (r >> 3) & (r >> 4)) & win;
+    pnqr_u32 s0 = (nr & (nr >> 1) & (nr >> 2) & (nr >> 3) & (nr >> 4)) & win;
+    pnqr_u32 st1 = s1 & ~(r << 1);
+    pnqr_u32 st0 = s0 & ~(nr << 1);
+    return nq_popcount32(s1) + nq_popcount32(s0)
+         + 2 * (nq_popcount32(st1) + nq_popcount32(st0));
 }
 
-
-// Draws the given sequence of 8-bit codewords (data and error correction) onto the entire
-// data area of this QR Code symbol. Function modules need to be marked off before this is called.
-static void drawCodewords(BitBucket *modules, BitBucket *isFunction, BitBucket *codewords) {
-    
-    pnqr_u32 bitLength = codewords->bitOffsetOrWidth;
-    pnqr_u8 *data = codewords->data;
-    
-    pnqr_u8 size = modules->bitOffsetOrWidth;
-    
-    // Bit index into the data
-    pnqr_u32 i = 0;
-    
-    // Do the funny zigzag scan
-    for (pnqr_s16 right = size - 1; right >= 1; right -= 2) {  // Index of right column in each column pair
-        if (right == 6) { right = 5; }
-        
-        for (pnqr_u8 vert = 0; vert < size; vert++) {  // Vertical counter
-            for (int j = 0; j < 2; j++) {
-                pnqr_u8 x = right - j;  // Actual x coordinate
-                pnqr_u8 upwards = ((right & 2) == 0) ^ (x < 6);
-                pnqr_u8 y = upwards ? size - 1 - vert : vert;  // Actual y coordinate
-                if (!bb_getBit(isFunction, x, y) && i < bitLength) {
-                    bb_setBit(modules, x, y, ((data[i >> 3] >> (7 - (i & 7))) & 1) != 0);
-                    i++;
-                }
-                // If there are any remainder bits (0 to 7), they are already
-                // set to 0/0/white when the grid of modules was initialized
-            }
+// Транспонирование битовой матрицы 32x32: a'[x] bit y == a[y] bit x.
+static void nq_transpose32(pnqr_u32 a[32]) {
+    pnqr_u32 m = 0x0000FFFFu;
+    for (int j = 16; j != 0; ) {
+        for (int k = 0; k < 32; k = (k + j + 1) & ~j) {
+            pnqr_u32 t = ((a[k] >> j) ^ a[k + j]) & m;
+            a[k] ^= t << j;
+            a[k + j] ^= t;
         }
+        j >>= 1;
+        if (j) m ^= m << j;
     }
 }
 
-
-
-
-#define PENALTY_N1      3
-#define PENALTY_N2      3
-#define PENALTY_N3     40
-#define PENALTY_N4     10
-
-// Calculates and returns the penalty score based on state of this QR Code's current modules.
-// This is used by the automatic mask choice algorithm to find the mask pattern that yields the lowest score.
-// @TODO: This can be optimized by working with the bytes instead of bits.
-static pnqr_u32 getPenaltyScore(BitBucket *modules) {
-    pnqr_u32 result = 0;
-    
-    pnqr_u8 size = modules->bitOffsetOrWidth;
-    
-    // Adjacent modules in row having same color
-    for (pnqr_u8 y = 0; y < size; y++) {
-        
-        pnqr_u8 colorX = bb_getBit(modules, 0, y);
-        for (pnqr_u8 x = 1, runX = 1; x < size; x++) {
-            pnqr_u8 cx = bb_getBit(modules, x, y);
-            if (cx != colorX) {
-                colorX = cx;
-                runX = 1;
-                
-            } else {
-                runX++;
-                if (runX == 5) {
-                    result += PENALTY_N1;
-                } else if (runX > 5) {
-                    result++;
-                }
-            }
-        }
+static long nq_penaltyRows32(const pnqr_u32 rows[32], int size) {
+    pnqr_u32 valid = (size == 32) ? 0xFFFFFFFFu : ((1u << size) - 1u);
+    long result = 0;
+    for (int y = 0; y < size; y++) {
+        result += nq_lineN1Bits(rows[y], size, valid);
+        result += nq_lineN3Bits(rows[y], size, valid) * NQ_PENALTY_N3;
     }
-    
-    // Adjacent modules in column having same color
-    for (pnqr_u8 x = 0; x < size; x++) {
-        pnqr_u8 colorY = bb_getBit(modules, x, 0);
-        for (pnqr_u8 y = 1, runY = 1; y < size; y++) {
-            pnqr_u8 cy = bb_getBit(modules, x, y);
-            if (cy != colorY) {
-                colorY = cy;
-                runY = 1;
-            } else {
-                runY++;
-                if (runY == 5) {
-                    result += PENALTY_N1;
-                } else if (runY > 5) {
-                    result++;
-                }
-            }
-        }
+    for (int y = 0; y < size - 1; y++) {
+        pnqr_u32 a = rows[y], b = rows[y + 1];
+        pnqr_u32 v1 = a & b;
+        pnqr_u32 v0 = (~a & ~b) & valid;
+        pnqr_u32 blk1 = v1 & (v1 >> 1);
+        pnqr_u32 blk0 = v0 & (v0 >> 1);
+        result += (long)(nq_popcount32(blk1) + nq_popcount32(blk0)) * NQ_PENALTY_N2;
     }
-    
-    pnqr_u16 black = 0;
-    for (pnqr_u8 y = 0; y < size; y++) {
-        pnqr_u16 bitsRow = 0, bitsCol = 0;
-        for (pnqr_u8 x = 0; x < size; x++) {
-            pnqr_u8 color = bb_getBit(modules, x, y);
+    int dark = 0;
+    for (int y = 0; y < size; y++) dark += nq_popcount32(rows[y]);
 
-            // 2*2 blocks of modules having same color
-            if (x > 0 && y > 0) {
-                pnqr_u8 colorUL = bb_getBit(modules, x - 1, y - 1);
-                pnqr_u8 colorUR = bb_getBit(modules, x, y - 1);
-                pnqr_u8 colorL = bb_getBit(modules, x - 1, y);
-                if (color == colorUL && color == colorUR && color == colorL) {
-                    result += PENALTY_N2;
-                }
-            }
-
-            // Finder-like pattern in rows and columns
-            bitsRow = ((bitsRow << 1) & 0x7FF) | color;
-            bitsCol = ((bitsCol << 1) & 0x7FF) | bb_getBit(modules, y, x);
-
-            // Needs 11 bits accumulated
-            if (x >= 10) {
-                if (bitsRow == 0x05D || bitsRow == 0x5D0) {
-                    result += PENALTY_N3;
-                }
-                if (bitsCol == 0x05D || bitsCol == 0x5D0) {
-                    result += PENALTY_N3;
-                }
-            }
-
-            // Balance of black and white modules
-            if (color) { black++; }
-        }
+    pnqr_u32 cols[32];
+    for (int i = 0; i < 32; i++) cols[i] = 0;
+    for (int y = 0; y < size; y++) cols[y] = rows[y];
+    nq_transpose32(cols);
+    for (int x = 0; x < size; x++) {
+        result += nq_lineN1Bits(cols[x], size, valid);
+        result += nq_lineN3Bits(cols[x], size, valid) * NQ_PENALTY_N3;
     }
 
-    // Find smallest k such that (45-5k)% <= dark/total <= (55+5k)%
-    pnqr_u16 total = size * size;
-    for (pnqr_u16 k = 0; black * 20 < (9 - k) * total || black * 20 > (11 + k) * total; k++) {
-        result += PENALTY_N4;
-    }
-    
+    int total = size * size;
+    int diff = dark * 20 - total * 10;
+    if (diff < 0) diff = -diff;
+    int k = (diff + total - 1) / total - 1;
+    result += (long)k * NQ_PENALTY_N4;
     return result;
 }
 
-
-
-static pnqr_u8 rs_multiply(pnqr_u8 x, pnqr_u8 y) {
-    // Russian peasant multiplication
-    // See: https://en.wikipedia.org/wiki/Ancient_Egyptian_multiplication
-    pnqr_u16 z = 0;
-    for (pnqr_s8 i = 7; i >= 0; i--) {
-        z = (z << 1) ^ ((z >> 7) * 0x11D);
-        z ^= ((y >> i) & 1) * x;
-    }
-    return z;
+// ---- Быстрый 64-битный скоринг масок для QR v4..v10 (размеры 33..57) ----
+static int nq_popcount64(pnqr_u64 x) {
+    x = x - ((x >> 1) & 0x5555555555555555ULL);
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    return (int)((x * 0x0101010101010101ULL) >> 56);
 }
 
-static void rs_init(pnqr_u8 degree, pnqr_u8 *coeff) {
-    pnqr_memset(coeff, 0, degree);
-    coeff[degree - 1] = 1;
-    
-    // Compute the product polynomial (x - r^0) * (x - r^1) * (x - r^2) * ... * (x - r^{degree-1}),
-    // drop the highest term, and store the rest of the coefficients in order of descending powers.
-    // Note that r = 0x02, which is a generator element of this field GF(2^8/0x11D).
-    pnqr_u16 root = 1;
-    for (pnqr_u8 i = 0; i < degree; i++) {
-        // Multiply the current product by (x - r^i)
-        for (pnqr_u8 j = 0; j < degree; j++) {
-            coeff[j] = rs_multiply(coeff[j], root);
-            if (j + 1 < degree) {
-                coeff[j] ^= coeff[j + 1];
+static int nq_lineN3Bits64(pnqr_u64 bits, int size, pnqr_u64 valid) {
+    int runs[80];
+    int nr = 0, p = 0, color = 0;
+    pnqr_u64 changes = (bits ^ (bits << 1)) & valid;
+    while (changes != 0) {
+        int x = __builtin_ctzll(changes);
+        changes &= changes - 1;
+        runs[nr++] = x - p;
+        color ^= 1;
+        p = x;
+    }
+    runs[nr++] = size - p;
+    if (color == 1) runs[nr++] = 0;
+    if (nr < 7) return 0;
+    runs[0] += size;
+    runs[nr - 1] += size;
+    int res = 0;
+    for (int k = 1; k + 5 < nr; k += 2) {
+        int n = runs[k];
+        if (runs[k + 1] == n && runs[k + 2] == n * 3 &&
+            runs[k + 3] == n && runs[k + 4] == n) {
+            int left = runs[k - 1], right = runs[k + 5];
+            res += (right >= n * 4 && left >= n) + (left >= n * 4 && right >= n);
+        }
+    }
+    return res;
+}
+
+static int nq_lineN1Bits64(pnqr_u64 r, int size, pnqr_u64 valid) {
+    pnqr_u64 nr = (~r) & valid;
+    pnqr_u64 win = (size >= 5) ? ((1ULL << (size - 4)) - 1ULL) : 0ULL;
+    pnqr_u64 s1 = (r & (r >> 1) & (r >> 2) & (r >> 3) & (r >> 4)) & win;
+    pnqr_u64 s0 = (nr & (nr >> 1) & (nr >> 2) & (nr >> 3) & (nr >> 4)) & win;
+    pnqr_u64 st1 = s1 & ~(r << 1);
+    pnqr_u64 st0 = s0 & ~(nr << 1);
+    return nq_popcount64(s1) + nq_popcount64(s0)
+         + 2 * (nq_popcount64(st1) + nq_popcount64(st0));
+}
+
+static void nq_transpose64(pnqr_u64 a[64]) {
+    pnqr_u64 m = 0x00000000FFFFFFFFULL;
+    for (int j = 32; j != 0; ) {
+        for (int k = 0; k < 64; k = (k + j + 1) & ~j) {
+            pnqr_u64 t = ((a[k] >> j) ^ a[k + j]) & m;
+            a[k] ^= t << j;
+            a[k + j] ^= t;
+        }
+        j >>= 1;
+        if (j) m ^= m << j;
+    }
+}
+
+static long nq_penaltyRows64(const pnqr_u64 rows[64], int size) {
+    pnqr_u64 valid = (size == 64) ? ~0ULL : ((1ULL << size) - 1ULL);
+    long result = 0;
+    for (int y = 0; y < size; y++) {
+        result += nq_lineN1Bits64(rows[y], size, valid);
+        result += nq_lineN3Bits64(rows[y], size, valid) * NQ_PENALTY_N3;
+    }
+    for (int y = 0; y < size - 1; y++) {
+        pnqr_u64 a = rows[y], b = rows[y + 1];
+        pnqr_u64 v1 = a & b;
+        pnqr_u64 v0 = (~a & ~b) & valid;
+        pnqr_u64 blk1 = v1 & (v1 >> 1);
+        pnqr_u64 blk0 = v0 & (v0 >> 1);
+        result += (long)(nq_popcount64(blk1) + nq_popcount64(blk0)) * NQ_PENALTY_N2;
+    }
+    int dark = 0;
+    for (int y = 0; y < size; y++) dark += nq_popcount64(rows[y]);
+
+    pnqr_u64 cols[64];
+    for (int i = 0; i < 64; i++) cols[i] = 0;
+    for (int y = 0; y < size; y++) cols[y] = rows[y];
+    nq_transpose64(cols);
+    for (int x = 0; x < size; x++) {
+        result += nq_lineN1Bits64(cols[x], size, valid);
+        result += nq_lineN3Bits64(cols[x], size, valid) * NQ_PENALTY_N3;
+    }
+
+    int total = size * size;
+    int diff = dark * 20 - total * 10;
+    if (diff < 0) diff = -diff;
+    int k = (diff + total - 1) / total - 1;
+    result += (long)k * NQ_PENALTY_N4;
+    return result;
+}
+
+static pnqr_u64 nq_readRowBits64(const pnqr_u8 buf[], int bitPos, int size) {
+    int byteIdx = bitPos >> 3;
+    int off = bitPos & 7;
+    int nbytes = (off + size + 7) >> 3;   // для size<=57 максимум 8 байт
+    pnqr_u64 v = 0;
+    for (int k = 0; k < nbytes; k++)
+        v |= (pnqr_u64)buf[1 + byteIdx + k] << (8 * k);
+    pnqr_u64 mask = (size == 64) ? ~0ULL : ((1ULL << size) - 1ULL);
+    return (v >> off) & mask;
+}
+
+static void nq_rowsDrawFormatBits64(pnqr_u64 rows[64], int qrsize, int ecl, int mask) {
+    static const int table[] = {1, 0, 3, 2};
+    int data = table[ecl] << 3 | mask;
+    int rem = data;
+    for (int i = 0; i < 10; i++)
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+    int bits = (data << 10 | rem) ^ 0x5412;
+#define NQ_RSET64(xx, yy, bb) do { \
+        if (bb) rows[yy] |= (pnqr_u64)(1ULL << (xx)); \
+        else    rows[yy] &= ~(pnqr_u64)(1ULL << (xx)); \
+    } while (0)
+    for (int i = 0; i <= 5; i++) NQ_RSET64(8, i, (bits >> i) & 1);
+    NQ_RSET64(8, 7, (bits >> 6) & 1);
+    NQ_RSET64(8, 8, (bits >> 7) & 1);
+    NQ_RSET64(7, 8, (bits >> 8) & 1);
+    for (int i = 9; i < 15; i++) NQ_RSET64(14 - i, 8, (bits >> i) & 1);
+    for (int i = 0; i < 8; i++) NQ_RSET64(qrsize - 1 - i, 8, (bits >> i) & 1);
+    for (int i = 8; i < 15; i++) NQ_RSET64(8, qrsize - 15 + i, (bits >> i) & 1);
+    NQ_RSET64(8, qrsize - 8, 1);
+#undef NQ_RSET64
+}
+
+static void nq_writeRows64(pnqr_u8 qrcode[], const pnqr_u64 rows[64], int size) {
+    pnqr_u64 valid = (size == 64) ? ~0ULL : ((1ULL << size) - 1ULL);
+    pnqr_u64 acc = 0;
+    int accBits = 0, out = 1;
+    for (int y = 0; y < size; y++) {
+        acc |= (rows[y] & valid) << accBits;
+        accBits += size;
+        while (accBits >= 8) {
+            qrcode[out++] = (pnqr_u8)(acc & 0xFF);
+            acc >>= 8;
+            accBits -= 8;
+        }
+    }
+    if (accBits > 0) qrcode[out] = (pnqr_u8)(acc & 0xFF);
+}
+
+static pnqr_u32 nq_readRowBits32(const pnqr_u8 buf[], int bitPos, int size) {
+    int byteIdx = bitPos >> 3;
+    int off = bitPos & 7;
+    int nbytes = (off + size + 7) >> 3;
+    pnqr_u64 v = 0;
+    for (int k = 0; k < nbytes; k++)
+        v |= (pnqr_u64)buf[1 + byteIdx + k] << (8 * k);
+    pnqr_u32 mask = (size == 32) ? 0xFFFFFFFFu : ((1u << size) - 1u);
+    return (pnqr_u32)((v >> off) & mask);
+}
+
+static void nq_rowsDrawFormatBits(pnqr_u32 rows[32], int qrsize, int ecl, int mask) {
+    static const int table[] = {1, 0, 3, 2};
+    int data = table[ecl] << 3 | mask;
+    int rem = data;
+    for (int i = 0; i < 10; i++)
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+    int bits = (data << 10 | rem) ^ 0x5412;
+#define NQ_RSET(xx, yy, bb) do {         if (bb) rows[yy] |= (pnqr_u32)(1u << (xx));         else    rows[yy] &= ~(pnqr_u32)(1u << (xx));     } while (0)
+    for (int i = 0; i <= 5; i++) NQ_RSET(8, i, (bits >> i) & 1);
+    NQ_RSET(8, 7, (bits >> 6) & 1);
+    NQ_RSET(8, 8, (bits >> 7) & 1);
+    NQ_RSET(7, 8, (bits >> 8) & 1);
+    for (int i = 9; i < 15; i++) NQ_RSET(14 - i, 8, (bits >> i) & 1);
+    for (int i = 0; i < 8; i++) NQ_RSET(qrsize - 1 - i, 8, (bits >> i) & 1);
+    for (int i = 8; i < 15; i++) NQ_RSET(8, qrsize - 15 + i, (bits >> i) & 1);
+    NQ_RSET(8, qrsize - 8, 1);
+#undef NQ_RSET
+}
+
+static void nq_writeRows32(pnqr_u8 qrcode[], const pnqr_u32 rows[32], int size) {
+    pnqr_u32 valid = (size == 32) ? 0xFFFFFFFFu : ((1u << size) - 1u);
+    pnqr_u64 acc = 0;
+    int accBits = 0, out = 1;
+    for (int y = 0; y < size; y++) {
+        acc |= (pnqr_u64)(rows[y] & valid) << accBits;
+        accBits += size;
+        while (accBits >= 8) {
+            qrcode[out++] = (pnqr_u8)(acc & 0xFF);
+            acc >>= 8;
+            accBits -= 8;
+        }
+    }
+    if (accBits > 0) qrcode[out] = (pnqr_u8)(acc & 0xFF);
+}
+
+static long nq_getPenaltyScore(const pnqr_u8 qrcode[]) {
+    int qrsize = nq_getSize(qrcode);
+    long result = 0;
+
+    for (int y = 0; y < qrsize; y++) {
+        int runColor = 0;
+        int runX = 0;
+        int runHistory[7] = {0};
+        for (int x = 0; x < qrsize; x++) {
+            if (nq_getModuleBounded(qrcode, x, y) == runColor) {
+                runX++;
+                if (runX == 5) result += NQ_PENALTY_N1;
+                else if (runX > 5) result++;
+            } else {
+                nq_finderPenaltyAddHistory(runX, runHistory, qrsize);
+                if (!runColor)
+                    result += nq_finderPenaltyCountPatterns(runHistory) * NQ_PENALTY_N3;
+                runColor = nq_getModuleBounded(qrcode, x, y);
+                runX = 1;
             }
         }
-        root = (root << 1) ^ ((root >> 7) * 0x11D);  // Multiply by 0x02 mod GF(2^8/0x11D)
+        result += nq_finderPenaltyTerminateAndCount(runColor, runX, runHistory, qrsize) * NQ_PENALTY_N3;
     }
-}
-
-static void rs_getRemainder(pnqr_u8 degree, pnqr_u8 *coeff, pnqr_u8 *data, pnqr_u8 length, pnqr_u8 *result, pnqr_u8 stride) {
-    // Compute the remainder by performing polynomial division
-    
-    //for (pnqr_u8 i = 0; i < degree; i++) { result[] = 0; }
-    //pnqr_memset(result, 0, degree);
-    
-    for (pnqr_u8 i = 0; i < length; i++) {
-        pnqr_u8 factor = data[i] ^ result[0];
-        for (pnqr_u8 j = 1; j < degree; j++) {
-            result[(j - 1) * stride] = result[j * stride];
-        }
-        result[(degree - 1) * stride] = 0;
-        
-        for (pnqr_u8 j = 0; j < degree; j++) {
-            result[j * stride] ^= rs_multiply(coeff[j], factor);
-        }
-    }
-}
-
-
-
-
-static pnqr_s8 encodeDataCodewords(BitBucket *dataCodewords, const pnqr_u8 *text, pnqr_u16 length, pnqr_u8 version) {
-    pnqr_s8 mode = MODE_BYTE;
-    
-    if (isNumeric((char*)text, length)) {
-        mode = MODE_NUMERIC;
-        bb_appendBits(dataCodewords, 1 << MODE_NUMERIC, 4);
-        bb_appendBits(dataCodewords, length, getModeBits(version, MODE_NUMERIC));
-
-        pnqr_u16 accumData = 0;
-        pnqr_u8 accumCount = 0;
-        for (pnqr_u16 i = 0; i < length; i++) {
-            accumData = accumData * 10 + ((char)(text[i]) - '0');
-            accumCount++;
-            if (accumCount == 3) {
-                bb_appendBits(dataCodewords, accumData, 10);
-                accumData = 0;
-                accumCount = 0;
+    for (int x = 0; x < qrsize; x++) {
+        int runColor = 0;
+        int runY = 0;
+        int runHistory[7] = {0};
+        for (int y = 0; y < qrsize; y++) {
+            if (nq_getModuleBounded(qrcode, x, y) == runColor) {
+                runY++;
+                if (runY == 5) result += NQ_PENALTY_N1;
+                else if (runY > 5) result++;
+            } else {
+                nq_finderPenaltyAddHistory(runY, runHistory, qrsize);
+                if (!runColor)
+                    result += nq_finderPenaltyCountPatterns(runHistory) * NQ_PENALTY_N3;
+                runColor = nq_getModuleBounded(qrcode, x, y);
+                runY = 1;
             }
         }
-        
-        // 1 or 2 digits remaining
-        if (accumCount > 0) {
-            bb_appendBits(dataCodewords, accumData, accumCount * 3 + 1);
-        }
-        
-    } else if (isAlphanumeric((char*)text, length)) {
-        mode = MODE_ALPHANUMERIC;
-        bb_appendBits(dataCodewords, 1 << MODE_ALPHANUMERIC, 4);
-        bb_appendBits(dataCodewords, length, getModeBits(version, MODE_ALPHANUMERIC));
+        result += nq_finderPenaltyTerminateAndCount(runColor, runY, runHistory, qrsize) * NQ_PENALTY_N3;
+    }
 
-        pnqr_u16 accumData = 0;
-        pnqr_u8 accumCount = 0;
-        for (pnqr_u16 i = 0; i  < length; i++) {
-            accumData = accumData * 45 + getAlphanumeric((char)(text[i]));
-            accumCount++;
-            if (accumCount == 2) {
-                bb_appendBits(dataCodewords, accumData, 11);
-                accumData = 0;
-                accumCount = 0;
-            }
-        }
-        
-        // 1 character remaining
-        if (accumCount > 0) {
-            bb_appendBits(dataCodewords, accumData, 6);
-        }
-        
-    } else {
-        bb_appendBits(dataCodewords, 1 << MODE_BYTE, 4);
-        bb_appendBits(dataCodewords, length, getModeBits(version, MODE_BYTE));
-        for (pnqr_u16 i = 0; i < length; i++) {
-            bb_appendBits(dataCodewords, (char)(text[i]), 8);
+    for (int y = 0; y < qrsize - 1; y++) {
+        for (int x = 0; x < qrsize - 1; x++) {
+            int color = nq_getModuleBounded(qrcode, x, y);
+            if (color == nq_getModuleBounded(qrcode, x + 1, y) &&
+                color == nq_getModuleBounded(qrcode, x, y + 1) &&
+                color == nq_getModuleBounded(qrcode, x + 1, y + 1))
+                result += NQ_PENALTY_N2;
         }
     }
-    
-    //bb_setBits(dataCodewords, length, 4, getModeBits(version, mode));
-    
-    return mode;
+
+    int dark = 0;
+    for (int y = 0; y < qrsize; y++) {
+        for (int x = 0; x < qrsize; x++) {
+            if (nq_getModuleBounded(qrcode, x, y)) dark++;
+        }
+    }
+    int total = qrsize * qrsize;
+    int k = (int)((nq_labs(dark * 20L - total * 10L) + total - 1) / total) - 1;
+    result += k * NQ_PENALTY_N4;
+    return result;
 }
 
-static void performErrorCorrection(pnqr_u8 version, pnqr_u8 ecc, BitBucket *data) {
-    
-    // See: http://www.thonky.com/qr-code-tutorial/structure-final-message
-    
-#if LOCK_VERSION == 0
-    pnqr_u8 numBlocks = NUM_ERROR_CORRECTION_BLOCKS[ecc][version - 1];
-    pnqr_u16 totalEcc = NUM_ERROR_CORRECTION_CODEWORDS[ecc][version - 1];
-    pnqr_u16 moduleCount = NUM_RAW_DATA_MODULES[version - 1];
-#else
-    pnqr_u8 numBlocks = NUM_ERROR_CORRECTION_BLOCKS[ecc];
-    pnqr_u16 totalEcc = NUM_ERROR_CORRECTION_CODEWORDS[ecc];
-    pnqr_u16 moduleCount = NUM_RAW_DATA_MODULES;
-#endif
-    
-    pnqr_u8 blockEccLen = totalEcc / numBlocks;
-    pnqr_u8 numShortBlocks = numBlocks - moduleCount / 8 % numBlocks;
-    pnqr_u8 shortBlockLen = moduleCount / 8 / numBlocks;
-    
-    pnqr_u8 shortDataBlockLen = shortBlockLen - blockEccLen;
-    
-    pnqr_u8 result[data->capacityBytes];
-    pnqr_memset(result, 0, sizeof(result));
-    
-    pnqr_u8 coeff[blockEccLen];
-    rs_init(blockEccLen, coeff);
-    
-    pnqr_u16 offset = 0;
-    pnqr_u8 *dataBytes = data->data;
-    
-    
-    // Interleave all short blocks
-    for (pnqr_u8 i = 0; i < shortDataBlockLen; i++) {
-        pnqr_u16 index = i;
-        pnqr_u8 stride = shortDataBlockLen;
-        for (pnqr_u8 blockNum = 0; blockNum < numBlocks; blockNum++) {
-            result[offset++] = dataBytes[index];
-            
-#if LOCK_VERSION == 0 || LOCK_VERSION >= 5
-            if (blockNum == numShortBlocks) { stride++; }
-#endif
-            index += stride;
+// ---- сегменты ----
+static int nq_calcSegmentBitLength(int mode, size_t numChars) {
+    if (numChars > (size_t)NQ_INT16_MAX) return NQ_LENGTH_OVERFLOW;
+    long result = (long)numChars;
+    if (mode == NQ_MODE_NUMERIC)
+        result = (result * 10 + 2) / 3;
+    else if (mode == NQ_MODE_ALPHANUMERIC)
+        result = (result * 11 + 1) / 2;
+    else if (mode == NQ_MODE_BYTE)
+        result *= 8;
+    else if (mode == NQ_MODE_KANJI)
+        result *= 13;
+    else if (mode == NQ_MODE_ECI && numChars == 0)
+        result = 3 * 8;
+    else
+        return NQ_LENGTH_OVERFLOW;
+    if (result > NQ_INT16_MAX) return NQ_LENGTH_OVERFLOW;
+    return (int)result;
+}
+
+static size_t nq_calcSegmentBufferSize(int mode, size_t numChars) {
+    int temp = nq_calcSegmentBitLength(mode, numChars);
+    if (temp == NQ_LENGTH_OVERFLOW) return NQ_SIZE_MAX;
+    return ((size_t)temp + 7) / 8;
+}
+
+static int nq_numCharCountBits(int mode, int version) {
+    int i = (version + 7) / 17;
+    switch (mode) {
+        case NQ_MODE_NUMERIC: {
+            static const int temp[] = {10, 12, 14};
+            return temp[i];
+        }
+        case NQ_MODE_ALPHANUMERIC: {
+            static const int temp[] = {9, 11, 13};
+            return temp[i];
+        }
+        case NQ_MODE_BYTE: {
+            static const int temp[] = {8, 16, 16};
+            return temp[i];
+        }
+        case NQ_MODE_KANJI: {
+            static const int temp[] = {8, 10, 12};
+            return temp[i];
+        }
+        case NQ_MODE_ECI:
+            return 0;
+        default:
+            return -1;
+    }
+}
+
+static int nq_getTotalBits(const NayukiQrSegment segs[], size_t len, int version) {
+    long result = 0;
+    for (size_t i = 0; i < len; i++) {
+        int numChars = segs[i].numChars;
+        int bitLength = segs[i].bitLength;
+        int ccbits = nq_numCharCountBits(segs[i].mode, version);
+        if (ccbits < 0 || numChars >= (1L << ccbits))
+            return NQ_LENGTH_OVERFLOW;
+        result += 4L + ccbits + bitLength;
+        if (result > NQ_INT16_MAX)
+            return NQ_LENGTH_OVERFLOW;
+    }
+    return (int)result;
+}
+
+static NayukiQrSegment nq_makeNumeric(const char *digits, pnqr_u8 buf[]) {
+    NayukiQrSegment result;
+    size_t len = pnqr_strlen(digits);
+    result.mode = NQ_MODE_NUMERIC;
+    int bitLen = nq_calcSegmentBitLength(result.mode, len);
+    result.numChars = (int)len;
+    if (bitLen > 0)
+        pnqr_memset(buf, 0, ((size_t)bitLen + 7) / 8);
+    result.bitLength = 0;
+
+    unsigned int accumData = 0;
+    int accumCount = 0;
+    for (; *digits != 0; digits++) {
+        char c = *digits;
+        accumData = accumData * 10 + (unsigned int)(c - '0');
+        accumCount++;
+        if (accumCount == 3) {
+            nq_appendBitsToBuffer(accumData, 10, buf, &result.bitLength);
+            accumData = 0;
+            accumCount = 0;
         }
     }
-    
-    // Version less than 5 only have short blocks
-#if LOCK_VERSION == 0 || LOCK_VERSION >= 5
-    {
-        // Interleave long blocks
-        pnqr_u16 index = shortDataBlockLen * (numShortBlocks + 1);
-        pnqr_u8 stride = shortDataBlockLen;
-        for (pnqr_u8 blockNum = 0; blockNum < numBlocks - numShortBlocks; blockNum++) {
-            result[offset++] = dataBytes[index];
-            
-            if (blockNum == 0) { stride++; }
-            index += stride;
+    if (accumCount > 0)
+        nq_appendBitsToBuffer(accumData, accumCount * 3 + 1, buf, &result.bitLength);
+    result.data = buf;
+    return result;
+}
+
+static NayukiQrSegment nq_makeAlphanumeric(const char *text, pnqr_u8 buf[]) {
+    NayukiQrSegment result;
+    size_t len = pnqr_strlen(text);
+    result.mode = NQ_MODE_ALPHANUMERIC;
+    int bitLen = nq_calcSegmentBitLength(result.mode, len);
+    result.numChars = (int)len;
+    if (bitLen > 0)
+        pnqr_memset(buf, 0, ((size_t)bitLen + 7) / 8);
+    result.bitLength = 0;
+
+    unsigned int accumData = 0;
+    int accumCount = 0;
+    for (; *text != 0; text++) {
+        int idx = nq_alnumIndex(*text);
+        if (idx < 0) idx = 0;
+        accumData = accumData * 45 + (unsigned int)idx;
+        accumCount++;
+        if (accumCount == 2) {
+            nq_appendBitsToBuffer(accumData, 11, buf, &result.bitLength);
+            accumData = 0;
+            accumCount = 0;
         }
     }
-#endif
-    
-    // Add all ecc blocks, interleaved
-    pnqr_u8 blockSize = shortDataBlockLen;
-    for (pnqr_u8 blockNum = 0; blockNum < numBlocks; blockNum++) {
-        
-#if LOCK_VERSION == 0 || LOCK_VERSION >= 5
-        if (blockNum == numShortBlocks) { blockSize++; }
-#endif
-        rs_getRemainder(blockEccLen, coeff, dataBytes, blockSize, &result[offset + blockNum], numBlocks);
-        dataBytes += blockSize;
-    }
-    
-    pnqr_memcpy(data->data, result, data->capacityBytes);
-    data->bitOffsetOrWidth = moduleCount;
+    if (accumCount > 0)
+        nq_appendBitsToBuffer(accumData, 6, buf, &result.bitLength);
+    result.data = buf;
+    return result;
 }
 
-// We store the Format bits tightly packed into a single byte (each of the 4 modes is 2 bits)
-// The format bits can be determined by ECC_FORMAT_BITS >> (2 * ecc)
-static const pnqr_u8 ECC_FORMAT_BITS = (0x02 << 6) | (0x03 << 4) | (0x00 << 2) | (0x01 << 0);
-
-
-
-pnqr_u16 pnqr_getBufferSize(pnqr_u8 version) {
-    return bb_getGridSizeBytes(4 * version + 17);
-}
-
-// @TODO: Return error if data is too big.
-pnqr_s8 pnqr_initBytes(PnQr *qr, pnqr_u8 *modules, pnqr_u8 version, pnqr_u8 ecc, pnqr_u8 *data, pnqr_u16 length) {
-    pnqr_u8 size = version * 4 + 17;
-    qr->version = version;
-    qr->size = size;
-    qr->ecc = ecc;
-    qr->modules = modules;
-    
-    pnqr_u8 eccFormatBits = (ECC_FORMAT_BITS >> (2 * ecc)) & 0x03;
-    
-#if LOCK_VERSION == 0
-    pnqr_u16 moduleCount = NUM_RAW_DATA_MODULES[version - 1];
-    pnqr_u16 dataCapacity = moduleCount / 8 - NUM_ERROR_CORRECTION_CODEWORDS[eccFormatBits][version - 1];
-#else
-    version = LOCK_VERSION;
-    pnqr_u16 moduleCount = NUM_RAW_DATA_MODULES;
-    pnqr_u16 dataCapacity = moduleCount / 8 - NUM_ERROR_CORRECTION_CODEWORDS[eccFormatBits];
-#endif
-    
-    struct BitBucket codewords;
-    pnqr_u8 codewordBytes[bb_getBufferSizeBytes(moduleCount)];
-    bb_initBuffer(&codewords, codewordBytes, (pnqr_s32)sizeof(codewordBytes));
-    
-    // Place the data code words into the buffer
-    pnqr_s8 mode = encodeDataCodewords(&codewords, data, length, version);
-    
-    if (mode < 0) { return -1; }
-    qr->mode = mode;
-    
-    // Add terminator and pad up to a byte if applicable
-    pnqr_u32 padding = (dataCapacity * 8) - codewords.bitOffsetOrWidth;
-    if (padding > 4) { padding = 4; }
-    bb_appendBits(&codewords, 0, padding);
-    bb_appendBits(&codewords, 0, (8 - codewords.bitOffsetOrWidth % 8) % 8);
-
-    // Pad with alternate bytes until data capacity is reached
-    for (pnqr_u8 padByte = 0xEC; codewords.bitOffsetOrWidth < (dataCapacity * 8); padByte ^= 0xEC ^ 0x11) {
-        bb_appendBits(&codewords, padByte, 8);
-    }
-
-    BitBucket modulesGrid;
-    bb_initGrid(&modulesGrid, modules, size);
-    
-    BitBucket isFunctionGrid;
-    pnqr_u8 isFunctionGridBytes[bb_getGridSizeBytes(size)];
-    bb_initGrid(&isFunctionGrid, isFunctionGridBytes, size);
-    
-    // Draw function patterns, draw all codewords, do masking
-    drawFunctionPatterns(&modulesGrid, &isFunctionGrid, version, eccFormatBits);
-    performErrorCorrection(version, eccFormatBits, &codewords);
-    drawCodewords(&modulesGrid, &isFunctionGrid, &codewords);
-    
-    // Find the best (lowest penalty) mask
-    pnqr_u8 mask = 0;
-    pnqr_s32 minPenalty = PNQR_INT32_MAX;
-    for (pnqr_u8 i = 0; i < 8; i++) {
-        drawFormatBits(&modulesGrid, &isFunctionGrid, eccFormatBits, i);
-        applyMask(&modulesGrid, &isFunctionGrid, i);
-        int penalty = getPenaltyScore(&modulesGrid);
-        if (penalty < minPenalty) {
-            mask = i;
-            minPenalty = penalty;
-        }
-        applyMask(&modulesGrid, &isFunctionGrid, i);  // Undoes the mask due to XOR
-    }
-    
-    qr->mask = mask;
-    
-    // Overwrite old format bits
-    drawFormatBits(&modulesGrid, &isFunctionGrid, eccFormatBits, mask);
-    
-    // Apply the final choice of mask
-    applyMask(&modulesGrid, &isFunctionGrid, mask);
-
-    return 0;
-}
-
-pnqr_s8 pnqr_initText(PnQr *qr, pnqr_u8 *modules, pnqr_u8 version, pnqr_u8 ecc, const char *data) {
-    return pnqr_initBytes(qr, modules, version, ecc, (pnqr_u8*)data, pnqr_strlen(data));
-}
-
-pnqr_u8 pnqr_getModule(PnQr *qr, pnqr_u8 x, pnqr_u8 y) {
-    // x, y беззнаковые — достаточно проверки верхней границы.
-    if (x >= qr->size || y >= qr->size) {
+static int nq_encodeSegmentsAdvanced(const NayukiQrSegment segs[], size_t len, int ecl,
+        int minVersion, int maxVersion, int mask, int boostEcl,
+        pnqr_u8 tempBuffer[], pnqr_u8 qrcode[], int *outMask) {
+    if (minVersion < NQ_VERSION_MIN || maxVersion > NQ_VERSION_MAX ||
+        minVersion > maxVersion || (ecl < 0 || ecl > 3) ||
+        mask < -1 || mask > 7) {
+        qrcode[0] = 0;
+        if (outMask) *outMask = 0;
         return 0;
     }
 
-    pnqr_u32 offset = y * qr->size + x;
-    return (qr->modules[offset >> 3] & (1 << (7 - (offset & 0x07)))) != 0;
+    int version, dataUsedBits;
+    for (version = minVersion; ; version++) {
+        int dataCapacityBits = nq_getNumDataCodewords(version, ecl) * 8;
+        dataUsedBits = nq_getTotalBits(segs, len, version);
+        if (dataUsedBits != NQ_LENGTH_OVERFLOW && dataUsedBits <= dataCapacityBits)
+            break;
+        if (version >= maxVersion) {
+            qrcode[0] = 0;
+            if (outMask) *outMask = 0;
+            return 0;
+        }
+    }
+
+    for (int i = NQ_ECC_MEDIUM; i <= NQ_ECC_HIGH; i++) {
+        if (boostEcl && dataUsedBits <= nq_getNumDataCodewords(version, i) * 8)
+            ecl = i;
+    }
+
+    pnqr_memset(qrcode, 0, (size_t)NQ_BUFFER_LEN_FOR_VERSION(version));
+    int bitLen = 0;
+    for (size_t i = 0; i < len; i++) {
+        const NayukiQrSegment *seg = &segs[i];
+        nq_appendBitsToBuffer((unsigned int)seg->mode, 4, qrcode, &bitLen);
+        nq_appendBitsToBuffer((unsigned int)seg->numChars, nq_numCharCountBits(seg->mode, version), qrcode, &bitLen);
+        for (int j = 0; j < seg->bitLength; j++) {
+            int bit = (seg->data[j >> 3] >> (7 - (j & 7))) & 1;
+            nq_appendBitsToBuffer((unsigned int)bit, 1, qrcode, &bitLen);
+        }
+    }
+
+    int dataCapacityBits = nq_getNumDataCodewords(version, ecl) * 8;
+    int terminatorBits = dataCapacityBits - bitLen;
+    if (terminatorBits > 4) terminatorBits = 4;
+    nq_appendBitsToBuffer(0, terminatorBits, qrcode, &bitLen);
+    nq_appendBitsToBuffer(0, (8 - bitLen % 8) % 8, qrcode, &bitLen);
+
+    for (pnqr_u8 padByte = 0xEC; bitLen < dataCapacityBits; padByte ^= 0xEC ^ 0x11)
+        nq_appendBitsToBuffer(padByte, 8, qrcode, &bitLen);
+
+    nq_addEccAndInterleave(qrcode, version, ecl, tempBuffer);
+    nq_initializeFunctionModules(version, qrcode);
+    nq_drawCodewords(tempBuffer, nq_getNumRawDataModules(version) / 8, qrcode);
+    nq_drawLightFunctionModules(qrcode, version);
+    nq_initializeFunctionModules(version, tempBuffer);
+
+    int maskApplied = 0;
+    if (mask == NQ_MASK_AUTO) {
+        int qrsize = nq_getSize(qrcode);
+        if (qrsize <= 32) {
+            // Быстрый путь (версии 1..3, размеры 21/25/29): битовая матрица в u32.
+            pnqr_u32 base[32], func[32], rows[32], bestRows[32];
+            pnqr_u32 valid = (qrsize == 32) ? 0xFFFFFFFFu : ((1u << qrsize) - 1u);
+            for (int y = 0; y < qrsize; y++) {
+                base[y] = nq_readRowBits32(qrcode, y * qrsize, qrsize);
+                func[y] = nq_readRowBits32(tempBuffer, y * qrsize, qrsize);
+            }
+            long minPenalty = NQ_LONG_MAX;
+            for (int m = 0; m < 8; m++) {
+                for (int y = 0; y < qrsize; y++)
+                    rows[y] = base[y] ^ (NQ_MASK32[m][y % 12] & ~func[y] & valid);
+                nq_rowsDrawFormatBits(rows, qrsize, ecl, m);
+                long penalty = nq_penaltyRows32(rows, qrsize);
+                if (penalty < minPenalty) {
+                    minPenalty = penalty;
+                    mask = m;
+                    for (int y = 0; y < qrsize; y++) bestRows[y] = rows[y];
+                }
+            }
+            nq_writeRows32(qrcode, bestRows, qrsize);
+            maskApplied = 1;
+        } else if (qrsize <= 57) {
+            // Быстрый путь для v4..v10 (размеры 33..57): та же битовая логика в u64.
+            pnqr_u64 base[64], func[64], rows[64], bestRows[64];
+            pnqr_u64 valid = (1ULL << qrsize) - 1ULL;
+            for (int y = 0; y < qrsize; y++) {
+                base[y] = nq_readRowBits64(qrcode, y * qrsize, qrsize);
+                func[y] = nq_readRowBits64(tempBuffer, y * qrsize, qrsize);
+            }
+            long minPenalty = NQ_LONG_MAX;
+            for (int m = 0; m < 8; m++) {
+                for (int y = 0; y < qrsize; y++)
+                    rows[y] = base[y] ^ (NQ_MASK64[m][y % 12] & ~func[y] & valid);
+                nq_rowsDrawFormatBits64(rows, qrsize, ecl, m);
+                long penalty = nq_penaltyRows64(rows, qrsize);
+                if (penalty < minPenalty) {
+                    minPenalty = penalty;
+                    mask = m;
+                    for (int y = 0; y < qrsize; y++) bestRows[y] = rows[y];
+                }
+            }
+            nq_writeRows64(qrcode, bestRows, qrsize);
+            maskApplied = 1;
+        } else {
+            long minPenalty = NQ_LONG_MAX;
+            for (int i = 0; i < 8; i++) {
+                nq_applyMask(tempBuffer, qrcode, i);
+                nq_drawFormatBits(ecl, i, qrcode);
+                long penalty = nq_getPenaltyScore(qrcode);
+                if (penalty < minPenalty) {
+                    mask = i;
+                    minPenalty = penalty;
+                }
+                nq_applyMask(tempBuffer, qrcode, i);
+            }
+        }
+    }
+    if (!maskApplied) {
+        nq_applyMask(tempBuffer, qrcode, mask);
+        nq_drawFormatBits(ecl, mask, qrcode);
+    }
+    if (outMask) *outMask = mask;
+    return 1;
 }
 
-/*
-pnqr_u8 qrcode_getHexLength(PnQr *qrcode) {
-    return ((qr->size * qr->size) + 7) / 4;
+static int nq_encodeText(const char *text, pnqr_u8 tempBuffer[], pnqr_u8 qrcode[],
+        int ecl, int minVersion, int maxVersion, int mask, int boostEcl, int *outMask) {
+    size_t textLen = pnqr_strlen(text);
+    if (textLen == 0)
+        return nq_encodeSegmentsAdvanced(0, 0, ecl, minVersion, maxVersion,
+                                         mask, boostEcl, tempBuffer, qrcode, outMask);
+    size_t bufLen = (size_t)NQ_BUFFER_LEN_FOR_VERSION(maxVersion);
+
+    NayukiQrSegment seg;
+    if (nq_isNumeric(text)) {
+        if (nq_calcSegmentBufferSize(NQ_MODE_NUMERIC, textLen) > bufLen)
+            goto fail;
+        seg = nq_makeNumeric(text, tempBuffer);
+    } else if (nq_isAlphanumeric(text)) {
+        if (nq_calcSegmentBufferSize(NQ_MODE_ALPHANUMERIC, textLen) > bufLen)
+            goto fail;
+        seg = nq_makeAlphanumeric(text, tempBuffer);
+    } else {
+        if (textLen > bufLen)
+            goto fail;
+        for (size_t i = 0; i < textLen; i++)
+            tempBuffer[i] = (pnqr_u8)text[i];
+        seg.mode = NQ_MODE_BYTE;
+        seg.bitLength = nq_calcSegmentBitLength(seg.mode, textLen);
+        if (seg.bitLength == NQ_LENGTH_OVERFLOW)
+            goto fail;
+        seg.numChars = (int)textLen;
+        seg.data = tempBuffer;
+    }
+    return nq_encodeSegmentsAdvanced(&seg, 1, ecl, minVersion, maxVersion,
+                                     mask, boostEcl, tempBuffer, qrcode, outMask);
+
+fail:
+    qrcode[0] = 0;
+    if (outMask) *outMask = 0;
+    return 0;
 }
 
-void qrcode_getHex(PnQr *qr, char *result) {
-    
+static pnqr_u8 pnqr_getModule(PnQr *qr, pnqr_u8 x, pnqr_u8 y) {
+    if (!qr || !qr->modules || x >= qr->size || y >= qr->size) return 0;
+    int index = (int)y * (int)qr->size + (int)x;
+    return (pnqr_u8)((qr->modules[(index >> 3) + 1] >> (index & 7)) & 1);
 }
-*/
+
 
 // ============================================================
 // ============================================================
@@ -3048,7 +3663,7 @@ void qrcode_getHex(PnQr *qr, char *result) {
 
 #define PNQR_DEMO_ECC      ECC_MEDIUM   // качество: M (~15%)
 #define PNQR_MAX_VERSION   10           // до 57x57 модулей — с запасом, без большого стека
-#define PNQR_MAX_BYTES     ((4 * PNQR_MAX_VERSION + 17) * (4 * PNQR_MAX_VERSION + 17) / 8 + 1)
+#define PNQR_MAX_BYTES     (((4 * PNQR_MAX_VERSION + 17) * (4 * PNQR_MAX_VERSION + 17) + 7) / 8 + 1)
 
 // demo_bmp_save определён ниже в секции демо-рендера.
 static BOOL demo_bmp_save(const wchar_t *path, const BYTE *gray, int w, int h);
@@ -3058,38 +3673,30 @@ typedef struct {
     pnqr_u8 bits[PNQR_MAX_BYTES];
 } PnQrImage;
 
-// Форматные биты уровня ECC: M=00, L=01, H=10, Q=11.
-static pnqr_u8 pnqr_fmt_bits(pnqr_u8 ecc) {
-    return (pnqr_u8)((ECC_FORMAT_BITS >> (2 * ecc)) & 0x03);
-}
-
-// Сколько байт данных влезает в (version, ecc) в байтовом режиме.
-static int pnqr_byte_capacity(int version, pnqr_u8 ecc) {
-    int module_count = NUM_RAW_DATA_MODULES[version - 1];
-    int data_cw = module_count / 8 - NUM_ERROR_CORRECTION_CODEWORDS[pnqr_fmt_bits(ecc)][version - 1];
-    int mode_bits = version <= 9 ? 8 : 16;
-    long long bits = (long long)data_cw * 8 - 4 - mode_bits;
-    if (bits < 0) return 0;
-    return (int)(bits / 8);
-}
-
-// Минимальная версия, вмещающая len байт в байтовом режиме.
-// 0 — не помещается ни в одну поддерживаемую версию.
-static int pn_qr_min_version(int len, pnqr_u8 ecc) {
-    for (int v = 1; v <= PNQR_MAX_VERSION; v++)
-        if (len <= pnqr_byte_capacity(v, ecc)) return v;
-    return 0;
-}
-
-// Кодирует ASCII-строку в QR: минимальная подходящая версия, ECC Medium.
+// Кодирует ASCII-строку в QR: ECC Medium, версия 1..PNQR_MAX_VERSION по
+// фактическому режиму (numeric/alphanumeric/byte) — минимально необходимая,
+// маска выбирается автоматически. Строки, не влезающие в PNQR_MAX_VERSION,
+// отклоняются.
 static BOOL pn_qr_encode(const char *ascii, PnQrImage *out) {
-    int len = (int)pnqr_strlen(ascii);
-    if (len < 1) return FALSE;
-    int version = pn_qr_min_version(len, PNQR_DEMO_ECC);
-    if (version < 1) return FALSE;   // слишком длинное значение
-    pnqr_s8 rc = pnqr_initBytes(&out->qr, out->bits, (pnqr_u8)version,
-                                PNQR_DEMO_ECC, (pnqr_u8 *)ascii, (pnqr_u16)len);
-    return rc == 0;
+    if (!ascii || !out) return FALSE;
+    size_t len = pnqr_strlen(ascii);
+    if (len < 1 || len > 255) return FALSE;
+    pnqr_u8 temp[PNQR_MAX_BYTES];
+    int mask = 0;
+    if (!nq_encodeText(ascii, temp, out->bits, PNQR_DEMO_ECC,
+                       NQ_VERSION_MIN, PNQR_MAX_VERSION,
+                       NQ_MASK_AUTO, 0 /* boostEcl=false */, &mask))
+        return FALSE;
+    int size = out->bits[0];
+    if (size < 21 || size > 4 * PNQR_MAX_VERSION + 17) return FALSE;
+    out->qr.version = (pnqr_u8)((size - 17) / 4);
+    out->qr.size = (pnqr_u8)size;
+    out->qr.ecc = PNQR_DEMO_ECC;
+    out->qr.mode = nq_isNumeric(ascii) ? MODE_NUMERIC
+                 : (nq_isAlphanumeric(ascii) ? MODE_ALPHANUMERIC : MODE_BYTE);
+    out->qr.mask = (pnqr_u8)mask;
+    out->qr.modules = out->bits;
+    return TRUE;
 }
 
 // LRU-кэш QR-матриц: при печати разных ШК по очереди кодирование QR —
@@ -3098,7 +3705,7 @@ static BOOL pn_qr_encode(const char *ascii, PnQrImage *out) {
 #define QR_CACHE_SLOTS 8
 
 typedef struct {
-    char     ascii[128];
+    char     ascii[256];
     PnQrImage img;
     DWORD    used;
     BOOL     valid;
@@ -3197,17 +3804,14 @@ static void draw_qr_label_core(HDC hdc, const wchar_t *text, int w, int h,
     char ascii[256];
     int n = 0;
     for (; text[n] && n < 255; n++) {
-        if (text[n] < 32 || text[n] > 127) return;
+        if (text[n] < 32 || text[n] >= 127) return;
         ascii[n] = (char)text[n];
     }
     ascii[n] = 0;
     if (n < 1) return;
 
-    PnQrImage qr_copy;
-    PnQrImage *qrp = qr_image(ascii);
-    if (!qrp) return;
-    qr_copy = *qrp;                 // структура небольшая (~0.6 КБ)
-    PnQrImage qr = qr_copy;
+    PnQrImage *qr = qr_image(ascii);
+    if (!qr) return;
 
     // Разбиваем значение: всё, кроме последних 4 символов, + последние 4.
     int split = n > 4 ? n - 4 : 0;
@@ -3221,7 +3825,7 @@ static void draw_qr_label_core(HDC hdc, const wchar_t *text, int w, int h,
 
     // Автоподбор размера модуля: QR максимально крупный, но оставляем
     // минимум места под текст (текст затем авто-сжимается под остаток).
-    int qr_modules = qr.qr.size + 8;          // + тихая зона
+    int qr_modules = qr->qr.size + 8;         // + тихая зона
     if (module_px <= 0) {
         const int min_text_w = 88;
         int avail_w = w - 2 * margin_x - min_text_w;
@@ -3230,22 +3834,35 @@ static void draw_qr_label_core(HDC hdc, const wchar_t *text, int w, int h,
         int by_h = avail_h / qr_modules;
         module_px = by_w < by_h ? by_w : by_h;
         if (module_px < 1) module_px = 1;
+    } else {
+        // Явно заданный module_px (qrModulePx) клампим под размер этикетки,
+        // сохраняя минимум места под текст в центре.
+        const int min_text_w = 88;
+        int avail_w = w - 2 * margin_x - min_text_w;
+        int avail_h = h - 4;
+        int max_w = avail_w > 0 ? avail_w / (2 * qr_modules) : 0;
+        int max_h = avail_h > 0 ? avail_h / qr_modules : 0;
+        if (module_px > max_w) module_px = max_w;
+        if (module_px > max_h) module_px = max_h;
+        if (module_px < 1) module_px = 1;
     }
+    if (module_px < 2)
+        log_line(L"ВНИМАНИЕ: QR слишком мелкий (module_px < 2), возможна нечитаемость");
 
     int qr_side = qr_modules * module_px;
     int left_x = margin_x;
     int right_x = w - margin_x - qr_side;
     int qr_y = (h - qr_side) / 2;
 
-    draw_qr(hdc, &qr, left_x, qr_y, module_px);
-    draw_qr(hdc, &qr, right_x, qr_y, module_px);
+    draw_qr(hdc, qr, left_x, qr_y, module_px);
+    draw_qr(hdc, qr, right_x, qr_y, module_px);
 
     // Плотная центральная область между QR.
     // Текст начинается через 2 модуля от края символа (вдвое меньше
     // стандартной тихой зоны в 4 модуля) — визуальный зазор сокращён.
     int quiet_px = 4 * module_px;             // тихая зона символа
     int text_gap = 2 * module_px + gap_between;
-    int center_left = left_x + quiet_px + qr.qr.size * module_px + text_gap;
+    int center_left = left_x + quiet_px + qr->qr.size * module_px + text_gap;
     int center_right = right_x + quiet_px - text_gap;
     int center_w = center_right - center_left;
     int cx = (center_left + center_right) / 2;
@@ -3312,23 +3929,27 @@ static void draw_qr_label_core(HDC hdc, const wchar_t *text, int w, int h,
 // Серый буфер переиспользуется между вызовами.
 static BOOL demo_save_surface(const wchar_t *path, int w, int h) {
     static BYTE *gray = NULL;
-    static int gray_cap = 0;
+    static size_t gray_cap = 0;
+
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return FALSE;
+    if ((size_t)w > ((size_t)-1) / (size_t)h) return FALSE;
+    size_t need = (size_t)w * (size_t)h;
 
     if (!surf_read(w, h)) return FALSE;
 
-    if (w * h > gray_cap) {
-        BYTE *np = (BYTE *)HeapAlloc(GetProcessHeap(), 0, (size_t)w * h);
+    if (need > gray_cap) {
+        BYTE *np = (BYTE *)HeapAlloc(GetProcessHeap(), 0, need);
         if (!np) return FALSE;
         if (gray) HeapFree(GetProcessHeap(), 0, gray);
         gray = np;
-        gray_cap = w * h;
+        gray_cap = need;
     }
 
     const BYTE *bits = g_surf.bits;
     int stride = g_surf.read_stride;
     for (int y = 0; y < h; y++) {
-        const BYTE *row = bits + (size_t)y * stride;
-        BYTE *dst = gray + (size_t)y * w;
+        const BYTE *row = bits + (size_t)y * (size_t)stride;
+        BYTE *dst = gray + (size_t)y * (size_t)w;
         for (int x = 0; x < w; x++) {
             const BYTE *px = row + (size_t)x * 3;
             dst[x] = (BYTE)((30 * px[0] + 59 * px[1] + 11 * px[2]) / 100);
@@ -3348,7 +3969,7 @@ static BOOL demo_qr_label_render(const wchar_t *text, const wchar_t *path, const
     HDC hdc = surf_begin(w, h);
     if (!hdc) return FALSE;
 
-    draw_qr_label_core(hdc, text, w, h, 0 /* авто */, 4, 1, 32, 48);
+    draw_qr_label_core(hdc, text, w, h, (int)c->qr_module_px, 4, 1, 32, 48);
     return demo_save_surface(path, w, h);
 }
 
@@ -3392,7 +4013,7 @@ static BOOL print_qr_label(const wchar_t *text, const Config *c) {
     // Физические размеры в px (совпадают с демо при 203 dpi).
     int dpi_x = GetDeviceCaps(hdc, LOGPIXELSX);
     int dpi_y = GetDeviceCaps(hdc, LOGPIXELSY);
-    int module_px = 0;   // авто-подбор под размер этикетки
+    int module_px = (int)c->qr_module_px;   // 0 = авто; по умолчанию 3 px
     int margin_x = (int)(0.5 / 25.4 * dpi_x + 0.5);          // 0.5 мм
     int gap_between = (int)(0.125 / 25.4 * dpi_x + 0.5);     // 0.125 мм
     int prefix_size = (int)(4.0 / 25.4 * dpi_y + 0.5);       // 4 мм
@@ -3459,17 +4080,14 @@ static void draw_number_qr_core(HDC hdc, const wchar_t *text,
     char ascii[256];
     int n = 0;
     for (; qr_text[n] && n < 255; n++) {
-        if (qr_text[n] < 32 || qr_text[n] > 127) return;
+        if (qr_text[n] < 32 || qr_text[n] >= 127) return;
         ascii[n] = (char)qr_text[n];
     }
     ascii[n] = 0;
     if (n < 1) return;
 
-    PnQrImage qr_copy;
-    PnQrImage *qrp = qr_image(ascii);        // кэш последней матрицы
-    if (!qrp) return;                        // слишком длинное значение
-    qr_copy = *qrp;
-    PnQrImage qr = qr_copy;
+    PnQrImage *qr = qr_image(ascii);         // кэш последней матрицы
+    if (!qr) return;                         // слишком длинное значение
 
     int dpi_x = dpi;
     int margin_x = (int)(w * 0.05);
@@ -3480,23 +4098,36 @@ static void draw_number_qr_core(HDC hdc, const wchar_t *text,
     // иначе у 1–3-значных номеров QR отбирал ширину, а цифры упирались в неё
     // и не использовали высоту этикетки.
     int digits = count_digits(text);
-    int qr_percent = digits <= 3 ? 40 : 48;
-    int target = (w - 2 * margin_x) * qr_percent / 100;
-    if (target > avail_h) target = avail_h;
-    int modules = qr.qr.size + 8;            // + тихая зона 4 модуля
-    int module_px = target / modules;
-    if (module_px < 1) module_px = 1;
+    int modules = qr->qr.size + 8;           // + тихая зона 4 модуля
+    // Зазор между номером и QR — 1 мм (не меньше 4 px).
+    int gap = (int)(1.0 / 25.4 * dpi_x + 0.5);
+    if (gap < 4) gap = 4;
+    int module_px;
+    if (c->qr_module_px > 0) {
+        module_px = (int)c->qr_module_px;
+        int max_by_h = avail_h / modules;
+        int avail_w = w - 2 * margin_x - gap - 24; // минимум 24 px под номер
+        int max_by_w = avail_w > 0 ? avail_w / modules : 0;
+        if (module_px > max_by_h) module_px = max_by_h;
+        if (module_px > max_by_w) module_px = max_by_w;
+        if (module_px < 1) module_px = 1;
+    } else {
+        // 0 = прежний авто-подбор: до 48% ширины (40% для 1–3 цифр)
+        int qr_percent = digits <= 3 ? 40 : 48;
+        int target = (w - 2 * margin_x) * qr_percent / 100;
+        if (target > avail_h) target = avail_h;
+        module_px = target / modules;
+        if (module_px < 1) module_px = 1;
+    }
+    if (module_px < 2)
+        log_line(L"ВНИМАНИЕ: QR слишком мелкий (module_px < 2), возможна нечитаемость");
     int side = modules * module_px;
 
     int qr_x = w - margin_x - side;
     int qr_y = (h - side) / 2;
-    draw_qr(hdc, &qr, qr_x, qr_y, module_px);
+    draw_qr(hdc, qr, qr_x, qr_y, module_px);
 
-    // Область под номер — слева от QR. У QR уже есть своя тихая зона
-    // (4 модуля), поэтому визуальный зазор делаем небольшим — 1 мм:
-    // иначе номер зря мельчает, хотя справа/сверху места достаточно.
-    int gap = (int)(1.0 / 25.4 * dpi_x + 0.5);
-    if (gap < 4) gap = 4;
+    // Область под номер — слева от QR.
     int text_w = qr_x - gap;
     if (text_w < 24) return;
 
@@ -3668,19 +4299,31 @@ static void bb_free(ByteBuf *b) {
 }
 
 static BOOL bb_reserve(ByteBuf *b, int need) {
-    if (b->len + need <= b->cap) return TRUE;
+    if (!b || need < 0 || b->len < 0 || b->cap < 0) return FALSE;
 
-    int cap = b->cap > 0 ? b->cap : 4096;
-    while (cap < b->len + need) cap *= 2;
+    // Верхний предел буфера: 1 ГиБ - 1 (<= INT_MAX/2, помещается в int).
+    const size_t bb_limit = ((size_t)1 << 30) - 1;
+    if ((size_t)need > bb_limit || (size_t)b->len > bb_limit - (size_t)need)
+        return FALSE;
+    size_t required = (size_t)b->len + (size_t)need;
+    if (required <= (size_t)b->cap) return TRUE;
 
-    BYTE *np = (BYTE *)HeapAlloc(GetProcessHeap(), 0, (size_t)cap);
+    size_t cap = b->cap > 0 ? (size_t)b->cap : 4096;
+    while (cap < required) {
+        if (cap > bb_limit / 2) { cap = bb_limit; break; }
+        cap *= 2;
+    }
+    if (cap > bb_limit) cap = bb_limit;
+    if (cap < required || cap > (size_t)0x3FFFFFFFu) return FALSE;
+
+    BYTE *np = (BYTE *)HeapAlloc(GetProcessHeap(), 0, cap);
     if (!np) return FALSE;
     if (b->p) {
         memcpy(np, b->p, (size_t)b->len);
         HeapFree(GetProcessHeap(), 0, b->p);
     }
     b->p = np;
-    b->cap = cap;
+    b->cap = (int)cap;
     return TRUE;
 }
 
@@ -3699,19 +4342,39 @@ static BOOL bb_put_data(ByteBuf *b, const void *data, int n) {
 }
 
 // "1B 40 1D 76 30 00" → байты (пробелы, запятые, 0x и дефисы игнорируются).
-static void raw_init_bytes(const wchar_t *hex, ByteBuf *out) {
+static BOOL raw_init_bytes(const wchar_t *hex, ByteBuf *out) {
+    int digits = 0;
+    for (int i = 0; hex[i]; i++) {
+        wchar_t ch = hex[i];
+        if (ch == L'0' && (hex[i + 1] == L'x' || hex[i + 1] == L'X')) { i++; continue; }
+        if (ch >= L'0' && ch <= L'9') digits++;
+        else if (ch >= L'a' && ch <= L'f') digits++;
+        else if (ch >= L'A' && ch <= L'F') digits++;
+        else if (ch == L' ' || ch == L',' || ch == L'-') continue;
+        else return FALSE;                 // мусор — ошибка, ничего не добавляем
+    }
+    if ((digits & 1) != 0) return FALSE;   // нечётное число hex-цифр
+
+    int start_len = out->len;
     int hi = -1;
     for (int i = 0; hex[i]; i++) {
         wchar_t ch = hex[i];
+        if (ch == L'0' && (hex[i + 1] == L'x' || hex[i + 1] == L'X')) { i++; continue; }
         int v;
         if (ch >= L'0' && ch <= L'9') v = ch - L'0';
         else if (ch >= L'a' && ch <= L'f') v = ch - L'a' + 10;
         else if (ch >= L'A' && ch <= L'F') v = ch - L'A' + 10;
-        else if (ch == L' ' || ch == L',' || ch == L'-' || ch == L'x' || ch == L'X') continue;
-        else return;                       // мусор — игнорируем строку целиком
+        else continue;
         if (hi < 0) hi = v;
-        else { bb_put(out, (BYTE)((hi << 4) | v)); hi = -1; }
+        else {
+            if (!bb_put(out, (BYTE)((hi << 4) | v))) {
+                out->len = start_len;
+                return FALSE;
+            }
+            hi = -1;
+        }
     }
+    return TRUE;
 }
 
 // Готов ли транспорт (для ответа 503 no printer).
@@ -3738,6 +4401,11 @@ static BOOL raw_send(const Config *c, const BYTE *data, int len) {
         BOOL ok = FALSE;
 
         if (s != INVALID_SOCKET) {
+            DWORD snd_timeout = 5000;
+            if (setsockopt(s, SOL_SOCKET, SO_SNDTIMEO,
+                           (const char *)&snd_timeout, sizeof(snd_timeout)) != 0)
+                log_line(L"raw_send: setsockopt SO_SNDTIMEO failed");
+
             struct sockaddr_in a;
             int i = 0;
             while (i < (int)sizeof(a)) ((unsigned char *)&a)[i++] = 0;
@@ -3751,11 +4419,15 @@ static BOOL raw_send(const Config *c, const BYTE *data, int len) {
                 ok = TRUE;
                 while (sent < len) {
                     int n = send(s, (const char *)data + sent, len - sent, 0);
-                    if (n <= 0) { ok = FALSE; break; }
+                    if (n <= 0) { ok = FALSE; log_line(L"raw_send: send failed"); break; }
                     sent += n;
                 }
+            } else {
+                log_line(L"raw_send: connect failed");
             }
             closesocket(s);
+        } else {
+            log_line(L"raw_send: socket failed");
         }
 
         WSACleanup();
@@ -3800,20 +4472,28 @@ static BOOL escpos_build(const wchar_t *text, const wchar_t *qr, BOOL qr_label,
     if (!parse_paper(c->paper, &w_mm, &h_mm)) return FALSE;
 
     const int dpi = 203;                       // 80-мм термопринтеры: 203 dpi
-    int lw = (int)((double)w_mm / 25.4 * dpi + 0.5);
-    int lh = (int)((double)h_mm / 25.4 * dpi + 0.5);
-    if (lw < 16 || lh < 16) return FALSE;
+    double lwd = (double)w_mm / 25.4 * dpi + 0.5;
+    double lhd = (double)h_mm / 25.4 * dpi + 0.5;
+    if (!(lwd >= 16.0 && lwd <= 4096.0)) return FALSE;
+    if (!(lhd >= 16.0 && lhd <= 4096.0)) return FALSE;
+    int lw = (int)lwd;
+    int lh = (int)lhd;
+    if (lw < 16 || lw > 4096 || lh < 16 || lh > 4096) return FALSE;
 
-    int off = (int)((c->raw_x_offset_mm_x10 / 10.0) / 25.4 * dpi + 0.5);
+    long xoff = c->raw_x_offset_mm_x10;
+    if (xoff < 0) xoff = 0;
+    if (xoff > 5000) xoff = 5000;
+    int off = dtoi_clamped(((double)xoff / 10.0) / 25.4 * dpi + 0.5, 0, 4096);
     if (off < 0) off = 0;
+    if (lw > 4096 - off) return FALSE;
     int total_w = lw + off;
-    if (total_w > 4096) return FALSE;
+    if (total_w <= 0 || total_w > 4096) return FALSE;
 
     HDC mem = surf_begin(lw, lh);
     if (!mem) return FALSE;
 
     if (qr_label) {
-        draw_qr_label_core(mem, text, lw, lh, 0 /* авто */, 4, 1, 32, 48);
+        draw_qr_label_core(mem, text, lw, lh, (int)c->qr_module_px, 4, 1, 32, 48);
     } else if (c->qr_with_number && qr && qr[0]) {
         draw_number_qr_core(mem, text, qr, c, lw, lh, dpi);
     } else {
@@ -3821,17 +4501,28 @@ static BOOL escpos_build(const wchar_t *text, const wchar_t *qr, BOOL qr_label,
     }
 
     int bytes_per_row = (total_w + 7) / 8;
+    if (bytes_per_row <= 0 || bytes_per_row > 512) return FALSE;
     BOOL ok = surf_read(lw, lh);
 
     // Одна резервация под весь поток вместо нескольких удвоений ByteBuf.
     if (ok) {
-        int feed_dots = (int)((c->label_gap_mm_x10 / 10.0) / 25.4 * dpi + 0.5);
-        int expected = 8 + bytes_per_row * lh + 3 * (feed_dots / 255 + 1) + 32;
-        ok = bb_reserve(out, expected);
+        long gap = c->label_gap_mm_x10;
+        if (gap < 0) gap = 0;
+        if (gap > 5000) gap = 5000;
+        int feed_dots = dtoi_clamped(((double)gap / 10.0) / 25.4 * dpi + 0.5, 0, 4096);
+        size_t bpr = (size_t)bytes_per_row;
+        size_t lh_sz = (size_t)lh;
+        if (bpr == 0 || lh_sz > ((size_t)-1) / bpr) return FALSE;
+        size_t raster = bpr * lh_sz;
+        size_t feed_blocks = (size_t)feed_dots / 255 + 1;
+        if (raster > ((size_t)-1) - 8 - 32 - 3 * feed_blocks) return FALSE;
+        size_t expected_sz = 8 + raster + 3 * feed_blocks + 32;
+        if (expected_sz > 2147483647u) return FALSE;
+        ok = bb_reserve(out, (int)expected_sz);
     }
 
     if (ok) ok = bb_put(out, 0x1B) && bb_put(out, 0x40);          // ESC @
-    if (ok && c->raw_init_hex[0]) raw_init_bytes(c->raw_init_hex, out);
+    if (ok && c->raw_init_hex[0] && !raw_init_bytes(c->raw_init_hex, out)) ok = FALSE;
 
     if (ok) {
         ok = bb_put_data(out, "\x1D\x76\x30\x00", 4)             // GS v 0 m=0
@@ -3861,7 +4552,10 @@ static BOOL escpos_build(const wchar_t *text, const wchar_t *qr, BOOL qr_label,
 
     if (ok) {
         // Протяжка на зазор: ESC J n (n до 255 точек), несколько подряд.
-        int feed = (int)((c->label_gap_mm_x10 / 10.0) / 25.4 * dpi + 0.5);
+        long gap = c->label_gap_mm_x10;
+        if (gap < 0) gap = 0;
+        if (gap > 5000) gap = 5000;
+        int feed = dtoi_clamped(((double)gap / 10.0) / 25.4 * dpi + 0.5, 0, 4096);
         while (feed > 0 && ok) {
             int n = feed > 255 ? 255 : feed;
             ok = bb_put(out, 0x1B) && bb_put(out, 0x4A) && bb_put(out, (BYTE)n);
@@ -3906,37 +4600,58 @@ static BOOL print_raw(const wchar_t *text, const wchar_t *qr, BOOL qr_label,
 // Демо: рендер этикетки в файл без принтера (--demo-file)
 // ============================================================
 
+// Побайтовая запись little-endian без выравнивания указателя.
+static void put_le16(BYTE *p, unsigned v) {
+    p[0] = (BYTE)(v & 0xFF);
+    p[1] = (BYTE)((v >> 8) & 0xFF);
+}
+
+static void put_le32(BYTE *p, unsigned v) {
+    p[0] = (BYTE)(v & 0xFF);
+    p[1] = (BYTE)((v >> 8) & 0xFF);
+    p[2] = (BYTE)((v >> 16) & 0xFF);
+    p[3] = (BYTE)((v >> 24) & 0xFF);
+}
+
 // Запись 8-битного grayscale BMP.
 static BOOL demo_bmp_save(const wchar_t *path, const BYTE *gray, int w, int h) {
-    int row_bytes = (w + 3) & ~3;
-    int image_size = row_bytes * h;
-    int dib_size = 40 + 256 * 4;
-    int file_size = 14 + dib_size + image_size;
+    if (!path || !gray || w <= 0 || h <= 0 || w > 8192 || h > 8192)
+        return FALSE;
+
+    const size_t max_file = (size_t)0x7FFFFFFF;
+    size_t row_bytes = ((size_t)w + 3) & ~(size_t)3;
+    if (row_bytes < (size_t)w) return FALSE;
+    if ((size_t)h > max_file / row_bytes) return FALSE;
+    size_t image_size = row_bytes * (size_t)h;
+    size_t dib_size = (size_t)40 + 256 * 4;
+    if (image_size > max_file - 14 - dib_size) return FALSE;
+    size_t file_size = 14 + dib_size + image_size;
+    if (file_size > max_file) return FALSE;
 
     BYTE *buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, file_size);
     if (!buf) return FALSE;
-    for (int i = 0; i < file_size; i++) buf[i] = 0;
+    pnqr_memset(buf, 0, file_size);
 
     BYTE *p = buf;
     p[0] = 'B'; p[1] = 'M';
-    *(DWORD *)(p + 2) = (DWORD)file_size;
-    *(DWORD *)(p + 10) = (DWORD)(14 + dib_size);
+    put_le32(p + 2, (unsigned)file_size);
+    put_le32(p + 10, (unsigned)(14 + dib_size));
     p += 14;
-    *(DWORD *)(p + 0) = 40;
-    *(LONG *)(p + 4) = w;
-    *(LONG *)(p + 8) = -h;   // top-down
-    *(WORD *)(p + 12) = 1;
-    *(WORD *)(p + 14) = 8;   // 8-bit grayscale
-    *(DWORD *)(p + 20) = (DWORD)image_size;
-    *(DWORD *)(p + 32) = 256;
+    put_le32(p + 0, 40);
+    put_le32(p + 4, (unsigned)w);
+    put_le32(p + 8, (unsigned)(-h));   // top-down
+    put_le16(p + 12, 1);
+    put_le16(p + 14, 8);   // 8-bit grayscale
+    put_le32(p + 20, (unsigned)image_size);
+    put_le32(p + 32, 256);
     p += 40;
     for (int i = 0; i < 256; i++) {
         p[0] = (BYTE)i; p[1] = (BYTE)i; p[2] = (BYTE)i; p[3] = 0;
         p += 4;
     }
     for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) *p++ = gray[(size_t)y * w + x];
-        int pad = row_bytes - w;
+        for (int x = 0; x < w; x++) *p++ = gray[(size_t)y * (size_t)w + (size_t)x];
+        int pad = (int)row_bytes - w;
         while (pad-- > 0) *p++ = 0;
     }
 
@@ -3947,7 +4662,8 @@ static BOOL demo_bmp_save(const wchar_t *path, const BYTE *gray, int w, int h) {
         return FALSE;
     }
     DWORD wrote = 0;
-    BOOL ok = WriteFile(hf, buf, file_size, &wrote, NULL);
+    BOOL ok = WriteFile(hf, buf, (DWORD)file_size, &wrote, NULL) &&
+              wrote == (DWORD)file_size;
     CloseHandle(hf);
     HeapFree(GetProcessHeap(), 0, buf);
     return ok;
@@ -3955,6 +4671,7 @@ static BOOL demo_bmp_save(const wchar_t *path, const BYTE *gray, int w, int h) {
 
 // Запись произвольного бинарного файла (для --raw-dump).
 static BOOL write_bin_file(const wchar_t *path, const BYTE *data, int len) {
+    if (!path || !data || len <= 0) return FALSE;
     HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return FALSE;

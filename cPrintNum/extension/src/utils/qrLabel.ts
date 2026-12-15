@@ -70,11 +70,110 @@ export function createCanvasTextMeasurer(): TextMeasurer | undefined {
   };
 }
 
+// Таблицы из C-службы (printnum-win7.c): число сырых модулей данных
+// и число ECC-кодовых слов для уровня Medium (индекс — версия - 1).
+const NUM_RAW_DATA_MODULES = [
+  208, 359, 567, 807, 1079, 1383, 1568, 1936, 2336, 2768, 3232, 3728, 4256, 4651, 5243, 5867, 6523,
+  7211, 7931, 8683, 9252, 10068, 10916, 11796, 12708, 13652, 14628, 15371, 16411, 17483, 18587,
+  19723, 20891, 22091, 23008, 24272, 25568, 26896, 28256, 29648,
+];
+
+const NUM_ECC_CODEWORDS_MEDIUM = [
+  10, 16, 26, 36, 48, 64, 72, 88, 110, 130, 150, 176, 198, 216, 240, 280, 308, 338, 364, 416, 442,
+  476, 504, 560, 588, 644, 700, 728, 784, 812, 868, 924, 980, 1036, 1064, 1120, 1204, 1260, 1316,
+  1372,
+];
+
+/**
+ * Максимальная версия, которую поддерживает C-служба (PNQR_MAX_VERSION).
+ * Для ECC Medium в байтовом режиме это 213 байт (версия 10).
+ */
+const MAX_QR_VERSION = 10;
+
+type QrMode = "Numeric" | "Alphanumeric" | "Byte";
+
+const ALPHANUMERIC_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+
+/** Число кодовых слов данных версии `version` для ECC Medium. */
+function qrDataCodewords(version: number): number {
+  const rawModules = NUM_RAW_DATA_MODULES[version - 1];
+  const eccCodewords = NUM_ECC_CODEWORDS_MEDIUM[version - 1];
+  if (rawModules === undefined || eccCodewords === undefined) return 0;
+  return Math.floor(rawModules / 8) - eccCodewords;
+}
+
+/** Число бит служебных полей/символов для режима и версии. */
+function qrModeDataBits(version: number, mode: QrMode, chars: number): number {
+  const countBits =
+    mode === "Numeric"
+      ? version <= 9
+        ? 10
+        : version <= 26
+          ? 12
+          : 14
+      : mode === "Alphanumeric"
+        ? version <= 9
+          ? 9
+          : version <= 26
+            ? 11
+            : 13
+        : version <= 9
+          ? 8
+          : 16;
+  let payloadBits: number;
+  if (mode === "Numeric") {
+    payloadBits = Math.floor(chars / 3) * 10 + [0, 4, 7][chars % 3];
+  } else if (mode === "Alphanumeric") {
+    payloadBits = Math.floor(chars / 2) * 11 + (chars % 2) * 6;
+  } else {
+    payloadBits = chars * 8;
+  }
+  return 4 + countBits + payloadBits;
+}
+
+/** Максимальное число символов версии `version` в данном режиме (ECC Medium). */
+export function qrCapacity(version: number, mode: QrMode): number {
+  const dataBits = qrDataCodewords(version) * 8;
+  if (dataBits <= 0) return 0;
+  let n = 0;
+  while (qrModeDataBits(version, mode, n + 1) <= dataBits) n++;
+  return n;
+}
+
+/** Ёмкость версии в байтовом режиме (совместимость с прежним API). */
+export function qrByteCapacity(version: number): number {
+  return qrCapacity(version, "Byte");
+}
+
+/**
+ * Режим кодирования по правилам C-службы (`encodeDataCodewords`):
+ * только цифры → Numeric, иначе только алфавитно-цифровой набор QR →
+ * Alphanumeric, иначе Byte.
+ */
+export function qrModeForText(text: string): QrMode {
+  if (/^[0-9]+$/.test(text)) return "Numeric";
+  for (let i = 0; i < text.length; i++) {
+    if (!ALPHANUMERIC_CHARS.includes(text[i])) return "Byte";
+  }
+  return "Alphanumeric";
+}
+
+/**
+ * Минимальная версия QR (1..MAX_QR_VERSION), вмещающая `length` символов
+ * в данном режиме для ECC Medium. 0 — не помещается.
+ */
+export function qrMinVersion(length: number, mode: QrMode): number {
+  for (let version = 1; version <= MAX_QR_VERSION; version++) {
+    if (length <= qrCapacity(version, mode)) return version;
+  }
+  return 0;
+}
+
 /**
  * Строит SVG комбинированной этикетки.
  *
  * Бросает ошибку, если значение пустое или содержит не-ASCII символы:
- * C-служба (`draw_qr_label_core`) тоже принимает только ASCII 32..127.
+ * C-служба (`draw_qr_label_core`) тоже принимает только ASCII 32..126.
  */
 export function buildQrLabelSvg(input: string, options: QrLabelOptions = {}): QrLabel {
   const text = input.trim();
@@ -82,8 +181,8 @@ export function buildQrLabelSvg(input: string, options: QrLabelOptions = {}): Qr
 
   for (const ch of text) {
     const code = ch.charCodeAt(0);
-    if (code < 32 || code > 127) {
-      throw new Error(`Недопустимый символ '${ch}': QR-этикетка поддерживает только ASCII 32..127`);
+    if (code < 32 || code >= 127) {
+      throw new Error(`Недопустимый символ '${ch}': QR-этикетка поддерживает только ASCII 32..126`);
     }
   }
 
@@ -92,9 +191,17 @@ export function buildQrLabelSvg(input: string, options: QrLabelOptions = {}): Qr
   const dpi = options.dpi ?? DEFAULT_DPI;
   const measure = options.measureText ?? approxTextWidth;
 
-  // QR: авто-версия, ECC Medium — как PNQR_DEMO_ECC в C-службе.
-  const qr = qrcode(0, "M");
-  qr.addData(text, "Byte");
+  // QR: ECC Medium, режим и версия — как в C-службе (PNQR_DEMO_ECC):
+  // режим выбирается автоматически, версия — минимальная под этот режим.
+  const mode = qrModeForText(text);
+  const version = qrMinVersion(text.length, mode);
+  if (version < 1) {
+    throw new Error(
+      `Слишком длинное значение для QR-этикетки: максимум ${qrCapacity(MAX_QR_VERSION, mode)} символов`,
+    );
+  }
+  const qr = qrcode(version as Parameters<typeof qrcode>[0], "M");
+  qr.addData(text, mode);
   qr.make();
 
   const count = qr.getModuleCount();

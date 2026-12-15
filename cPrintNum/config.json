@@ -27,5 +27,6 @@
   "checkerMm": 10,
   "outline": true,
   "outlineMm": 5,
-  "qrWithNumber": true
+  "qrWithNumber": true,
+  "qrModulePx": 3
 }
