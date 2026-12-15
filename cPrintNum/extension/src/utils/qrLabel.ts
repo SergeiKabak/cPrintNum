@@ -122,7 +122,8 @@ function qrModeDataBits(version: number, mode: QrMode, chars: number): number {
           : 16;
   let payloadBits: number;
   if (mode === "Numeric") {
-    payloadBits = Math.floor(chars / 3) * 10 + [0, 4, 7][chars % 3];
+    const rem = chars % 3;
+    payloadBits = Math.floor(chars / 3) * 10 + (rem === 0 ? 0 : rem === 1 ? 4 : 7);
   } else if (mode === "Alphanumeric") {
     payloadBits = Math.floor(chars / 2) * 11 + (chars % 2) * 6;
   } else {
@@ -153,7 +154,7 @@ export function qrByteCapacity(version: number): number {
 export function qrModeForText(text: string): QrMode {
   if (/^[0-9]+$/.test(text)) return "Numeric";
   for (let i = 0; i < text.length; i++) {
-    if (!ALPHANUMERIC_CHARS.includes(text[i])) return "Byte";
+    if (!ALPHANUMERIC_CHARS.includes(text.charAt(i))) return "Byte";
   }
   return "Alphanumeric";
 }

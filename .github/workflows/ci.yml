@@ -142,7 +142,7 @@ jobs:
             if (-not (Test-Path $path)) { throw "нет файла $f" }
             $b = [IO.File]::ReadAllBytes($path)
             if ($b.Length -lt 8 -or $b[0] -ne 0x1B -or $b[1] -ne 0x40) { throw "raw-поток $f не начинается с ESC @" }
-            Write-Host "OK raw $f: $($b.Length) байт"
+            Write-Host "OK raw ${f}: $($b.Length) байт"
           }
 
       - name: HTTP API smoke + previewDir (без принтера)
