@@ -20,12 +20,32 @@
 
 import { CELL_CODE_RE, LABEL_BARCODE_RE, QR_PAYLOAD_RE } from "@/utils/constants";
 
+/** Настройки приёмки по скану: URL-подстрока и JSON-пути к значениям ответа. */
+export type ReceiveExtractionConfig = {
+  receiveUrl: string;
+  receiveAddressPath: string;
+  receiveQrPath: string;
+};
+
+/**
+ * Значения по умолчанию для нового ReceiveByScanV2:
+ *   GET /p-api/inbound/Receive/ReceiveByScanV2
+ *   article.articles[].article.position.address  -> "164-10"
+ *   article.articles[].article.label             -> "ii50310198162"
+ */
+export const DEFAULT_RECEIVE_EXTRACTION: ReceiveExtractionConfig = {
+  // Подстрока нового пути ReceiveByScanV2 (и совместимых вариантов).
+  receiveUrl: "/p-api/inbound/Receive/ReceiveByScan",
+  receiveAddressPath: "article.articles[*].article.position.address",
+  receiveQrPath: "article.articles[*].article.label",
+};
+
 /** Подстроки URL, по которым узнаём нужные ответы Ozon. */
 export const OZON_ENDPOINTS = {
   transferByBarcode: "/MicroFFTransferApi/TransferByBarcodeArticle",
   transferPacking: "/MicroFFTransferApi/TransferPackingArticle",
   // Приёмка по скану: отдаёт ячейку в article.articles[].article.position.address.
-  receiveByScan: "/p-api/inbound/ReceiveByScan",
+  receiveByScan: DEFAULT_RECEIVE_EXTRACTION.receiveUrl,
   // Резолвер приёмки: отдаёт И адрес ячейки, И штрихкод товара.
   resolve: "/p-api/inbound/Resolver/GetResolveEntity",
 } as const;
@@ -159,12 +179,97 @@ function shelfQr(data: unknown, key: string): string | null {
   return pickQrCode(obj);
 }
 
+type JsonPathStep = { key?: string; index?: number | null };
+
+/** Простой JSON-path: `a.b[0].c`, `a.b[*].c`, `a.b[].c`. */
+function parseJsonPath(path: string): JsonPathStep[] | null {
+  const src = path.trim();
+  if (!src) return null;
+  const steps: JsonPathStep[] = [];
+  let i = 0;
+  while (i < src.length) {
+    const ch = src.charAt(i);
+    if (ch === ".") {
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      const close = src.indexOf("]", i + 1);
+      if (close < 0) return null;
+      const inside = src.slice(i + 1, close).trim();
+      if (inside === "" || inside === "*") steps.push({ index: null });
+      else if (/^\d+$/.test(inside)) steps.push({ index: Number(inside) });
+      else return null;
+      i = close + 1;
+      continue;
+    }
+    let j = i;
+    while (j < src.length && src.charAt(j) !== "." && src.charAt(j) !== "[") j++;
+    const key = src.slice(i, j).trim();
+    if (!key) return null;
+    steps.push({ key });
+    i = j;
+  }
+  return steps.length ? steps : null;
+}
+
+/**
+ * Достаёт все значения из JSON по пути с поддержкой массивов:
+ * `article.articles[*].article.position.address`.
+ * Возвращает [] при пустом/невалидном пути или отсутствии значений.
+ */
+export function extractJsonPath(value: unknown, path: string): unknown[] {
+  const steps = parseJsonPath(path);
+  if (!steps) return [];
+  const out: unknown[] = [];
+  let visited = 0;
+
+  const walk = (node: unknown, si: number): void => {
+    if (out.length >= 32 || visited++ > 500) return;
+    if (si === steps.length) {
+      out.push(node);
+      return;
+    }
+    const step = steps[si];
+    if (!step) return;
+    if (typeof step.key === "string") {
+      if (!node || typeof node !== "object" || Array.isArray(node)) return;
+      const rec = node as Record<string, unknown>;
+      if (!Object.prototype.hasOwnProperty.call(rec, step.key)) return;
+      walk(rec[step.key], si + 1);
+      return;
+    }
+    if (!Array.isArray(node)) return;
+    if (step.index === null) {
+      const n = Math.min(node.length, 50);
+      for (let k = 0; k < n; k++) walk(node[k], si + 1);
+    } else if (typeof step.index === "number" && step.index < node.length) {
+      walk(node[step.index], si + 1);
+    }
+  };
+
+  walk(value, 0);
+  return out;
+}
+
+function firstQrPath(value: unknown, path: string): string | null {
+  for (const candidate of extractJsonPath(value, path)) {
+    if (typeof candidate !== "string") continue;
+    const code = candidate.trim();
+    if (code && QR_PAYLOAD_RE.test(code)) return code;
+  }
+  return null;
+}
+
 /** Быстрый префильтр URL до `JSON.parse`. */
-export function isInterestingUrl(url: string): boolean {
+export function isInterestingUrl(
+  url: string,
+  receive: ReceiveExtractionConfig = DEFAULT_RECEIVE_EXTRACTION,
+): boolean {
   return (
     url.includes(OZON_ENDPOINTS.transferByBarcode) ||
     url.includes(OZON_ENDPOINTS.transferPacking) ||
-    url.includes(OZON_ENDPOINTS.receiveByScan) ||
+    (!!receive.receiveUrl && url.includes(receive.receiveUrl)) ||
     url.includes(OZON_ENDPOINTS.resolve)
   );
 }
@@ -236,6 +341,7 @@ export function parsePlacement(
   url: string,
   data: unknown,
   origin: PlacementOrigin = "xhr",
+  receive: ReceiveExtractionConfig = DEFAULT_RECEIVE_EXTRACTION,
 ): Placement | null {
   // Сначала дешёвая проверка размещения: findBarcode обходит весь JSON,
   // поэтому запускаем его только для ответов с валидной ячейкой/полкой.
@@ -287,25 +393,47 @@ export function parsePlacement(
     });
   }
 
-  if (url.includes(OZON_ENDPOINTS.receiveByScan)) {
-    // {"article":{"articles":[{"article":{"label":"…","position":{"address":"1-2"}}}]}}
+  if (!!receive.receiveUrl && url.includes(receive.receiveUrl)) {
+    // ReceiveByScanV2:
+    // {"article":{"articles":[{"article":{"label":"ii…","position":{"address":"164-10"}}}]}}
+    const qrFromPath = receive.receiveQrPath ? firstQrPath(data, receive.receiveQrPath) : null;
+
+    // 1) Настраиваемый JSON-путь к номеру (по умолчанию position.address).
+    if (receive.receiveAddressPath) {
+      for (const value of extractJsonPath(data, receive.receiveAddressPath)) {
+        const parsed = cellOrShelf(value);
+        if (!parsed) continue;
+        return normalizePlacement({
+          text: parsed.text,
+          kind: parsed.kind,
+          endpoint: "receiveByScan",
+          origin,
+          dedupe: "consecutive",
+          raw: typeof value === "string" ? value.trim() : String(value ?? ""),
+          qr: qrFromPath ?? undefined,
+        });
+      }
+    }
+
+    // 2) Резервный структурный разбор (если путь пустой/не подошёл).
     const list = (data as any)?.article?.articles;
     if (!Array.isArray(list)) return null;
 
     for (const item of list) {
       const inner = item?.article ?? {};
       const pos = inner.position ?? {};
-      const text = typeof pos.address === "string" ? pos.address.trim() : "";
-      if (!text || !CELL_CODE_RE.test(text)) continue;
+      const raw = typeof pos.address === "string" ? pos.address.trim() : "";
+      const parsed = cellOrShelf(raw);
+      if (!parsed) continue;
 
-      const code = pickQrCode(inner) ?? findBarcode(data) ?? undefined;
+      const code = qrFromPath ?? pickQrCode(inner) ?? findBarcode(data) ?? undefined;
       return normalizePlacement({
-        text,
-        kind: "cell",
+        text: parsed.text,
+        kind: parsed.kind,
         endpoint: "receiveByScan",
         origin,
         dedupe: "consecutive",
-        raw: text,
+        raw,
         qr: code,
       });
     }

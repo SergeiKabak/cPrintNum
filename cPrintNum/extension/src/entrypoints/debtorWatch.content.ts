@@ -13,6 +13,7 @@
 
 declare const chrome: any;
 
+import { AUTO_PRINT_KEY, normalizeAutoPrint } from "@/utils/autoPrintSettings";
 import { readDebtors, type Debtor } from "@/utils/debtors";
 import { applyGiveoutGuard } from "@/utils/giveoutGuard";
 import { codeMatches } from "@/utils/ozonSessions";
@@ -59,20 +60,27 @@ export default defineContentScript({
 
     /** Сообщает pageHook текущие настройки (у него нет доступа к chrome.storage). */
     const pushSettings = () => {
-      chrome.storage.local.get([SCAN_GUARD_KEY, FOREIGN_GUARD_KEY], (stored: any) => {
-        foreignGuard = stored?.[FOREIGN_GUARD_KEY] !== false;
-        window.postMessage(
-          {
-            source: "PrintNum",
-            type: "SETTINGS",
-            payload: {
-              scanGuard: stored?.[SCAN_GUARD_KEY] === true,
-              foreignGuard,
+      chrome.storage.local.get(
+        [SCAN_GUARD_KEY, FOREIGN_GUARD_KEY, AUTO_PRINT_KEY],
+        (stored: any) => {
+          foreignGuard = stored?.[FOREIGN_GUARD_KEY] !== false;
+          const auto = normalizeAutoPrint(stored?.[AUTO_PRINT_KEY]);
+          window.postMessage(
+            {
+              source: "PrintNum",
+              type: "SETTINGS",
+              payload: {
+                scanGuard: stored?.[SCAN_GUARD_KEY] === true,
+                foreignGuard,
+                receiveUrl: auto.receiveUrl,
+                receiveAddressPath: auto.receiveAddressPath,
+                receiveQrPath: auto.receiveQrPath,
+              },
             },
-          },
-          location.origin,
-        );
-      });
+            location.origin,
+          );
+        },
+      );
     };
 
     chrome.storage.local.get([BLOCK_KEY], (stored: any) => {
@@ -84,7 +92,9 @@ export default defineContentScript({
     const onStorageChanged = (changes: any, area: string) => {
       if (area !== "local") return;
       if (changes?.debtors) loadDebtors();
-      if (changes?.[SCAN_GUARD_KEY] || changes?.[FOREIGN_GUARD_KEY]) pushSettings();
+      if (changes?.[SCAN_GUARD_KEY] || changes?.[FOREIGN_GUARD_KEY] || changes?.[AUTO_PRINT_KEY]) {
+        pushSettings();
+      }
       if (changes?.[BLOCK_KEY] && typeof changes[BLOCK_KEY].newValue === "boolean") {
         blockGiveout = changes[BLOCK_KEY].newValue;
         if (!blockGiveout) {

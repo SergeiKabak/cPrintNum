@@ -4,6 +4,8 @@
  * Модуль чистый: используется в popup, content script и background.
  */
 
+import { DEFAULT_RECEIVE_EXTRACTION } from "@/utils/ozonPlacements";
+
 export const AUTO_PRINT_KEY = "autoPrint";
 export const LAST_AUTO_PRINT_KEY = "lastAutoPrint";
 export const LAST_AUTO_PRINT_EVENT_KEY = "lastAutoPrintEvent";
@@ -26,6 +28,12 @@ export type AutoPrintSettings = {
   dedupeMs: number;
   /** Защита DOM+XHR от двойной печати в режиме `both`, мс. */
   overlapGuardMs: number;
+  /** URL-подстрока запроса приёмки по скану (ReceiveByScanV2). */
+  receiveUrl: string;
+  /** JSON-путь к номеру ячейки в ответе приёмки. */
+  receiveAddressPath: string;
+  /** JSON-путь к ШК/QR в ответе приёмки. */
+  receiveQrPath: string;
 };
 
 /**
@@ -40,6 +48,9 @@ export const DEFAULT_AUTO_PRINT: AutoPrintSettings = {
   resolve: true,
   dedupeMs: 5000,
   overlapGuardMs: 1000,
+  receiveUrl: DEFAULT_RECEIVE_EXTRACTION.receiveUrl,
+  receiveAddressPath: DEFAULT_RECEIVE_EXTRACTION.receiveAddressPath,
+  receiveQrPath: DEFAULT_RECEIVE_EXTRACTION.receiveQrPath,
 };
 
 export type AutoPrintEvent = {
@@ -52,6 +63,11 @@ export type AutoPrintEvent = {
   qr?: string;
   at: number;
 };
+
+function textSetting(value: unknown, fallback: string): string {
+  if (typeof value !== "string") return fallback;
+  return value.trim().slice(0, 256);
+}
 
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {
   const n = typeof value === "number" ? value : Number(value);
@@ -75,5 +91,8 @@ export function normalizeAutoPrint(value: unknown): AutoPrintSettings {
     resolve: typeof v.resolve === "boolean" ? v.resolve : DEFAULT_AUTO_PRINT.resolve,
     dedupeMs: clampInt(v.dedupeMs, 0, 60000, DEFAULT_AUTO_PRINT.dedupeMs),
     overlapGuardMs: clampInt(v.overlapGuardMs, 0, 10000, DEFAULT_AUTO_PRINT.overlapGuardMs),
+    receiveUrl: textSetting(v.receiveUrl, DEFAULT_AUTO_PRINT.receiveUrl),
+    receiveAddressPath: textSetting(v.receiveAddressPath, DEFAULT_AUTO_PRINT.receiveAddressPath),
+    receiveQrPath: textSetting(v.receiveQrPath, DEFAULT_AUTO_PRINT.receiveQrPath),
   };
 }

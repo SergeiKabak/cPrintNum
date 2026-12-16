@@ -155,8 +155,57 @@ export default function AutoPrintPanel() {
           />
           <span className="text-[10px] leading-snug text-muted-foreground">
             Перед приёмкой проверяем, для какого ПВЗ отправление: чужое — блокируем и показываем
-            название. Заодно даёт QR (номер отправления) на этикетке приёмки. Выключено — печатаем
-            только ячейку из ReceiveByScan, без QR.
+            название. QR на этикетке приёмки берётся из ответа ReceiveByScanV2 (label), а если его
+            там нет — из Entity/Find. Выключено — печатаем только ячейку из ReceiveByScan, без QR.
+          </span>
+        </div>
+
+        {/* Приёмка по скану: URL и JSON-пути к значениям ответа */}
+        <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/20 p-3">
+          <span className="text-[11px] font-medium text-muted-foreground">
+            Приёмка по скану: URL и поля ответа
+          </span>
+          <label className="flex flex-col gap-1">
+            <span className="text-[10px] text-muted-foreground">
+              URL/подстрока запроса приёмки (пусто — выключить перехват приёмки)
+            </span>
+            <input
+              type="text"
+              value={settings.receiveUrl}
+              placeholder={DEFAULT_AUTO_PRINT.receiveUrl}
+              onInput={(e) => patch({ receiveUrl: (e.target as HTMLInputElement).value })}
+              className="h-7 w-full rounded-md border border-border bg-background px-2 text-[11px] outline-none focus:ring-2 focus:ring-ring"
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="text-[10px] text-muted-foreground">
+              Путь к номеру ячейки (JSON path, [] или [*] — массив; пусто — встроенный разбор)
+            </span>
+            <input
+              type="text"
+              value={settings.receiveAddressPath}
+              placeholder={DEFAULT_AUTO_PRINT.receiveAddressPath}
+              onInput={(e) => patch({ receiveAddressPath: (e.target as HTMLInputElement).value })}
+              className="h-7 w-full rounded-md border border-border bg-background px-2 text-[11px] outline-none focus:ring-2 focus:ring-ring"
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="text-[10px] text-muted-foreground">
+              Путь к ШК/QR (JSON path; пусто — встроенный разбор label/barcode)
+            </span>
+            <input
+              type="text"
+              value={settings.receiveQrPath}
+              placeholder={DEFAULT_AUTO_PRINT.receiveQrPath}
+              onInput={(e) => patch({ receiveQrPath: (e.target as HTMLInputElement).value })}
+              className="h-7 w-full rounded-md border border-border bg-background px-2 text-[11px] outline-none focus:ring-2 focus:ring-ring"
+            />
+          </label>
+          <span className="text-[10px] leading-snug text-muted-foreground">
+            По умолчанию: <code>{DEFAULT_AUTO_PRINT.receiveUrl}</code> (подходит для
+            ReceiveByScanV2), номер — <code>{DEFAULT_AUTO_PRINT.receiveAddressPath}</code>, QR —{" "}
+            <code>{DEFAULT_AUTO_PRINT.receiveQrPath}</code>. Путь — через точку, массивы:{" "}
+            <code>articles[*]</code> или <code>articles[0]</code>.
           </span>
         </div>
 

@@ -19,10 +19,12 @@
  */
 
 import {
+  DEFAULT_RECEIVE_EXTRACTION,
   findBarcode,
   isInterestingUrl,
   parsePlacement,
   type Placement,
+  type ReceiveExtractionConfig,
 } from "@/utils/ozonPlacements";
 import {
   POSTINGS_ENDPOINT,
@@ -249,9 +251,10 @@ export default defineUnlistedScript({
     let scanGuardEnabled = false;
 
     /**
-     * Блокировка приёмки чужих отправлений: перед `/p-api/inbound/ReceiveByScan`
-     * узнаём `destinationPlaceName` (Entity/Find → full-info) и сравниваем с
-     * названием текущего ПВЗ (`/api2/stores/current` → store.name).
+     * Блокировка приёмки чужих отправлений: перед запросом приёмки
+     * (ReceiveByScan/ReceiveByScanV2) узнаём `destinationPlaceName`
+     * (Entity/Find → full-info) и сравниваем с названием текущего ПВЗ
+     * (`/api2/stores/current` → store.name).
      */
     let foreignGuardEnabled = true;
     /** Название ПВЗ, напр. «МИНСК_89» (из stores/current). */
@@ -262,13 +265,16 @@ export default defineUnlistedScript({
     let selectBody = "";
 
     /**
-     * `ШК → номер отправления` (entity.name из Entity/Find). Нужен для QR на
-     * приёмке: в ответе ReceiveByScan `label` не приходит, а в Entity/Find —
-     * приходит (`0116886705-0527-2`).
+     * `ШК → номер отправления` (entity.name из Entity/Find). Нужен как
+     * fallback для QR на приёмке, если в самом ответе ReceiveByScan(V2)
+     * нет `label`/`barcode`.
      */
     const scanNames = new Map<string, string>();
 
-    const RECEIVE_BY_SCAN = "/p-api/inbound/ReceiveByScan";
+    /** Настраиваемые URL приёмки и JSON-пути к номеру/QR (см. popup). */
+    const receiveConfig: ReceiveExtractionConfig = { ...DEFAULT_RECEIVE_EXTRACTION };
+    const isReceiveUrl = (url: string) =>
+      !!receiveConfig.receiveUrl && url.includes(receiveConfig.receiveUrl);
     const STORES_CURRENT = "/api2/stores/current";
     const ENTITY_FIND = "/p-api/article-tracking/Entity/Find";
     const ENTITY_FULL_INFO = "/api2/article-tracking/Entity/full-info";
@@ -304,7 +310,7 @@ export default defineUnlistedScript({
       }
     };
 
-    /** Штрихкод из тела запроса ReceiveByScan. */
+    /** Штрихкод из тела запроса приёмки. */
     const receiveBarcode = (body?: string): string => {
       if (!body) return "";
       try {
@@ -523,7 +529,7 @@ export default defineUnlistedScript({
      * ещё `Sessions` и `Postings` — иначе fetch/XHR-обёртки их отбрасывали.
      */
     const shouldHandle = (url: string) =>
-      isInterestingUrl(url) ||
+      isInterestingUrl(url, receiveConfig) ||
       url.includes(SESSIONS_ENDPOINT) ||
       url.includes(POSTINGS_ENDPOINT) ||
       url.includes(SEARCH_ENDPOINT) ||
@@ -593,20 +599,21 @@ export default defineUnlistedScript({
 
       if (url.includes(SESSIONS_ENDPOINT) || isGiveoutUrl(url)) {
         postSessions(data, rawText);
-        if (!isInterestingUrl(url)) return;
+        if (!isInterestingUrl(url, receiveConfig)) return;
       }
 
-      if (!isInterestingUrl(url)) return;
+      if (!isInterestingUrl(url, receiveConfig)) return;
 
-      const placement = parsePlacement(url, data, "xhr");
+      const placement = parsePlacement(url, data, "xhr", receiveConfig);
       if (!placement) return;
 
-      // Приёмка: QR берём из Entity/Find (ReceiveByScan label не отдаёт).
-      // При выключенном «Перехвате засыла» печатаем только ячейку, без QR.
+      // Приёмка: QR сначала из самого ответа (ReceiveByScanV2 отдаёт label),
+      // иначе fallback из Entity/Find. При выключенном «Перехвате засыла»
+      // печатаем только ячейку, без QR.
       if (placement.endpoint === "receiveByScan") {
         const scanned = receiveBarcode(body);
         const known = scanned ? scanNames.get(scanned) : undefined;
-        placement.qr = foreignGuardEnabled && known ? known : undefined;
+        placement.qr = foreignGuardEnabled ? (placement.qr ?? known) : undefined;
       }
 
       if (!placement.qr && body) {
@@ -625,11 +632,21 @@ export default defineUnlistedScript({
       if (event.source !== window) return;
       const data = event.data;
       if (data?.source !== "PrintNum" || data.type !== "SETTINGS") return;
-      if (typeof data.payload?.scanGuard === "boolean") {
-        scanGuardEnabled = data.payload.scanGuard;
+      const p = data.payload;
+      if (typeof p?.scanGuard === "boolean") {
+        scanGuardEnabled = p.scanGuard;
       }
-      if (typeof data.payload?.foreignGuard === "boolean") {
-        foreignGuardEnabled = data.payload.foreignGuard;
+      if (typeof p?.foreignGuard === "boolean") {
+        foreignGuardEnabled = p.foreignGuard;
+      }
+      if (typeof p?.receiveUrl === "string") {
+        receiveConfig.receiveUrl = p.receiveUrl.trim().slice(0, 256);
+      }
+      if (typeof p?.receiveAddressPath === "string") {
+        receiveConfig.receiveAddressPath = p.receiveAddressPath.trim().slice(0, 256);
+      }
+      if (typeof p?.receiveQrPath === "string") {
+        receiveConfig.receiveQrPath = p.receiveQrPath.trim().slice(0, 256);
       }
     });
 
@@ -709,7 +726,7 @@ export default defineUnlistedScript({
       // Чужое отправление: проверяем destinationPlaceName ДО отправки.
       const xurl = xhrUrls.get(this) || "";
       if (xurl.includes(STORES_SELECT) && body) selectBody = body;
-      if (xurl.includes(RECEIVE_BY_SCAN)) {
+      if (isReceiveUrl(xurl)) {
         const self = this as any;
         foreignDestination(receiveBarcode(body))
           .then((dest) => {
@@ -738,7 +755,7 @@ export default defineUnlistedScript({
         rememberAuth(args[1]?.headers);
         if (url.includes(STORES_SELECT) && body) selectBody = body;
 
-        if (url.includes(RECEIVE_BY_SCAN)) {
+        if (isReceiveUrl(url)) {
           return foreignDestination(receiveBarcode(body)).then((dest) => {
             if (dest) {
               postForeignBlocked(dest);

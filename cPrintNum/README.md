@@ -835,14 +835,20 @@ const API_BASE = `http://127.0.0.1:${PORT}`;
 
 | Ключ | Пишет | Читает | Формат |
 |---|---|---|---|
-| `autoPrint` | background (`onInstalled`), AutoPrintPanel | sendPrintNum, background | `{mode, shelf, packing, dedupeMs, overlapGuardMs}` |
+| `autoPrint` | background (`onInstalled`), AutoPrintPanel | sendPrintNum, debtorWatch, background | `{mode, shelf, packing, resolve, dedupeMs, overlapGuardMs, receiveUrl, receiveAddressPath, receiveQrPath}` |
 | `lastAutoPrint` | background | background (дедуп) | `{text, kind, at}` |
 | `lastAutoPrintEvent` | background | AutoPrintPanel | `{text, kind, ok, status, error?, at}` |
 | `lastCopiedLabel` | labelCopy | BarcodeGenerator | `string` (`ii…`) |
 | `debtors` | popup (DebtorsPanel) | debtorWatch | `{id, clientId, name?, note?, at}[]` |
 
 `autoPrint` дефолт (`DEFAULT_AUTO_PRINT`): `mode:"dom"`, `shelf:true`,
-`packing:true`, `dedupeMs:5000`, `overlapGuardMs:1000`.
+`packing:true`, `resolve:true`, `dedupeMs:5000`, `overlapGuardMs:1000`,
+`receiveUrl:"/p-api/inbound/Receive/ReceiveByScan"`,
+`receiveAddressPath:"article.articles[*].article.position.address"`,
+`receiveQrPath:"article.articles[*].article.label"` — URL-подстрока приёмки и
+JSON-пути к номеру/QR настраиваются в popup («Приёмка по скану: URL и поля
+ответа»); пустой URL отключает перехват приёмки, пустой путь включает
+встроенный резервный разбор.
 `onInstalled`: если ключа нет — новая установка получает `mode:"xhr"`,
 обновление — `mode:"dom"`; если пользователь уже менял — не трогается.
 
@@ -874,7 +880,7 @@ const API_BASE = `http://127.0.0.1:${PORT}`;
 | Эндпоинт | Где лежит ячейка | QR |
 |---|---|---|
 | `/p-api/inbound/Resolver/GetResolveEntity` | `article.address` | `article.label` → `article.barcode` |
-| `/p-api/inbound/ReceiveByScan` (приёмка по скану) | `article.articles[].article.position.address` | `label`/`barcode` того же объекта |
+| `/p-api/inbound/Receive/ReceiveByScanV2` (приёмка по скану; URL/пути настраиваются) | `article.articles[*].article.position.address` | `article.articles[*].article.label` (fallback `barcode` / Entity/Find) |
 | `/p-api/wms-selector/MicroFFTransferApi/TransferByBarcodeArticle` | `transferSuccess.cell` (ячейка `382` **или** полка `Полка 88`) | `transferSuccess.barcode` (`scanit`/`name`) |
 | `/p-api/wms-selector/MicroFFTransferApi/TransferPackingArticle` | `success.cell` | `success.barcode` |
 
@@ -1276,8 +1282,9 @@ content script отвечает `SETTINGS { scanGuard }` на `SETTINGS_REQUEST`
 
 **Перехват засыла (`foreignGuard`, по умолчанию ВКЛ).** Галка — popup →
 «Автопечать при размещении» → «Перехват засыла».
-Перед отправкой `/p-api/inbound/ReceiveByScan` расширение проверяет, для какого
-ПВЗ предназначено отправление:
+Перед отправкой запроса приёмки (по умолчанию
+`/p-api/inbound/Receive/ReceiveByScanV2`, подстрока настраивается в popup)
+расширение проверяет, для какого ПВЗ предназначено отправление:
 
 1. `POST /p-api/article-tracking/Entity/Find`
    `{name: "<ШК>", entityType: "GRPC_ENTITY_TYPE_ARTICLE", isManualInput: false}`
@@ -1297,12 +1304,18 @@ content script отвечает `SETTINGS { scanGuard }` на `SETTINGS_REQUEST`
 `stores/current`; проверка ограничена 1500 мс и при любой ошибке пропускает
 запрос (fail-open) — приёмка не встаёт.
 
-**Что печатается на приёмке.** `ReceiveByScan` не отдаёт `label`, поэтому:
+**Что печатается на приёмке.** В `ReceiveByScanV2` `label` (`ii…`) приходит
+прямо в `article.articles[].article.label`; он используется как QR, а если его
+нет — fallback на номер отправления из `Entity/Find`:
 
 | Перехват засыла | Этикетка |
 |---|---|
-| ВКЛ | ячейка из `ReceiveByScan` + **QR = номер отправления** (`entity.name` из `Entity/Find`) |
-| ВЫКЛ | только ячейка из `ReceiveByScan`, **без QR** (и без лишних запросов) |
+| ВКЛ | ячейка из ответа приёмки (по JSON-пути) + QR = `label` из ответа, иначе `entity.name` из `Entity/Find` |
+| ВЫКЛ | только ячейка из ответа приёмки, **без QR** |
+
+URL-подстрока и JSON-пути (`receiveUrl`, `receiveAddressPath`, `receiveQrPath`)
+задаются в popup → «Автопечать при размещении» → «Приёмка по скану: URL и поля
+ответа»; поддерживаются массивы `[*]`/`[0]`/`[]` и вложенные поля через точку.
 
 Для QR на этикетке в службе должен быть включён `qrWithNumber` («QR рядом с
 номером» в «Настройках печати»), иначе `/print-number` QR проигнорирует.
