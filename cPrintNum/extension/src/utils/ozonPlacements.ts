@@ -34,8 +34,8 @@ export type ReceiveExtractionConfig = {
  *   article.articles[].article.label             -> "ii50310198162"
  */
 export const DEFAULT_RECEIVE_EXTRACTION: ReceiveExtractionConfig = {
-  // Подстрока нового пути ReceiveByScanV2 (и совместимых вариантов).
-  receiveUrl: "/p-api/inbound/Receive/ReceiveByScan",
+  // Точная подстрока текущего запроса приёмки Ozon (ReceiveByScanV2).
+  receiveUrl: "/p-api/inbound/Receive/ReceiveByScanV2",
   receiveAddressPath: "article.articles[*].article.position.address",
   receiveQrPath: "article.articles[*].article.label",
 };

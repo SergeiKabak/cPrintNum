@@ -843,7 +843,7 @@ const API_BASE = `http://127.0.0.1:${PORT}`;
 
 `autoPrint` дефолт (`DEFAULT_AUTO_PRINT`): `mode:"dom"`, `shelf:true`,
 `packing:true`, `resolve:true`, `dedupeMs:5000`, `overlapGuardMs:1000`,
-`receiveUrl:"/p-api/inbound/Receive/ReceiveByScan"`,
+`receiveUrl:"/p-api/inbound/Receive/ReceiveByScanV2"`,
 `receiveAddressPath:"article.articles[*].article.position.address"`,
 `receiveQrPath:"article.articles[*].article.label"` — URL-подстрока приёмки и
 JSON-пути к номеру/QR настраиваются в popup («Приёмка по скану: URL и поля
