@@ -29,6 +29,10 @@ void canvas_draw_qr(Canvas *c, const QrMatrix *qr, int x, int y, int module_px);
  * pixel_size is the glyph cell height in pixels (scaled bitmap, 8..200).
  * bold=nonzero applies a 1-pixel right embolden. */
 void canvas_draw_text(Canvas *c, int x, int y, const char *text, int pixel_size, int bold);
+/* Draws text with checkerboard fill and optional black contour to save
+ * thermal printhead energy (cell_px <= 0 means plain text). */
+void canvas_draw_text_checker(Canvas *c, int x, int y, const char *text,
+                              int pixel_size, int bold, int cell_px, int outline_px);
 int canvas_text_width(const char *text, int pixel_size, int bold);
 int canvas_text_height(int pixel_size);
 

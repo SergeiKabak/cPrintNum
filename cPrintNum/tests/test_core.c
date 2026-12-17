@@ -319,12 +319,38 @@ static void test_tspl_build(void)
     canvas_free(&cv);
 }
 
+static void test_canvas_checker(void)
+{
+    Canvas plain, chk;
+    int plain_black = 0, chk_black = 0;
+    CHECK(canvas_init(&plain, 120, 80) == 0);
+    CHECK(canvas_init(&chk, 120, 80) == 0);
+    if (plain.pixels && chk.pixels) {
+        canvas_clear(&plain);
+        canvas_clear(&chk);
+        canvas_draw_text(&plain, 4, 10, "164-10", 40, 0);
+        canvas_draw_text_checker(&chk, 4, 10, "164-10", 40, 0, 2, 1);
+        for (int y = 0; y < 80; y++) {
+            for (int x = 0; x < 120; x++) {
+                plain_black += (plain.pixels[(size_t)y * plain.stride + (x >> 3)] >> (7 - (x & 7))) & 1;
+                chk_black += (chk.pixels[(size_t)y * chk.stride + (x >> 3)] >> (7 - (x & 7))) & 1;
+            }
+        }
+        CHECK(plain_black > 0);
+        CHECK(chk_black > 0);
+        CHECK(chk_black < plain_black); /* шахматка экономит чёрные точки */
+    }
+    canvas_free(&plain);
+    canvas_free(&chk);
+}
+
 int main(void)
 {
     test_qr();
     test_canvas();
     test_canvas_draw_qr_and_pbm();
     test_tspl_build();
+    test_canvas_checker();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_core: %d failure(s)\n", g_failures);

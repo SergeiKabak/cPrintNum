@@ -1012,7 +1012,43 @@ static int fit_text_size(const char *text, int max_w, int max_h, int bold,
     return sz;
 }
 
-static void draw_centered_text(Canvas *c, const char *text,
+/* Checkerboard cell size for text with given digit count (old GDI parity). */
+static int checker_cell_px_cfg(const Config *c, int digits) {
+    double mm;
+    int cell, cfg;
+    if (digits <= 1) mm = 0.5;
+    else if (digits == 2) mm = 0.25;
+    else if (digits == 3) mm = 0.125;
+    else mm = 0.05;
+    cell = (int)(mm / 25.4 * 203.0 + 0.5);
+    if (cell < 2) cell = 2;
+    cfg = (int)(((double)c->checker_mm_x10 / 10.0) / 25.4 * 203.0 + 0.5);
+    if (cfg >= 1 && cell > cfg) cell = cfg;
+    return cell;
+}
+
+/* Contour thickness in pixels (outlineMm stored in 0.01 mm). */
+static int outline_pen_px_cfg(const Config *c) {
+    int pen = (int)(((double)c->outline_mm_x100 / 100.0) / 25.4 * 203.0 + 0.5);
+    if (c->outline_mm_x100 > 0 && pen < 1) pen = 1;
+    if (pen < 0) pen = 0;
+    if (pen > 32) pen = 32;
+    return pen;
+}
+
+static void draw_text_cfg(Canvas *c, const Config *cfg, int x, int y,
+                          const char *text, int size, int bold) {
+    if (!text || !text[0]) return;
+    if (cfg && cfg->checker) {
+        int cell = checker_cell_px_cfg(cfg, count_digits(text));
+        int pen = cfg->outline ? outline_pen_px_cfg(cfg) : 0;
+        canvas_draw_text_checker(c, x, y, text, size, bold, cell, pen);
+    } else {
+        canvas_draw_text(c, x, y, text, size, bold);
+    }
+}
+
+static void draw_centered_text(Canvas *c, const Config *cfg, const char *text,
                                int x, int y, int w, int h,
                                int bold, int underline, int start_size) {
     int sz, tw, th, tx, ty;
@@ -1026,7 +1062,7 @@ static void draw_centered_text(Canvas *c, const char *text,
     if (ty < 0) ty = 0;
     if (tx >= c->width_px) tx = c->width_px - 1;
     if (ty >= c->height_px) ty = c->height_px - 1;
-    canvas_draw_text(c, tx, ty, text, sz, bold);
+    draw_text_cfg(c, cfg, tx, ty, text, sz, bold);
     if (underline) {
         int lw = tw;
         int lh = th / 12;
@@ -1123,7 +1159,7 @@ static int build_number_label(const Config *c, const char *text,
                 area_x = 0;
                 area_w = text_w;
             }
-            draw_centered_text(out, text, area_x, area_y, area_w, area_h,
+            draw_centered_text(out, c, text, area_x, area_y, area_w, area_h,
                                bold, c->end_line, area_h);
         }
     } else {
@@ -1143,7 +1179,7 @@ static int build_number_label(const Config *c, const char *text,
             area_h = h;
         }
         bold = number_is_bold(c, text);
-        draw_centered_text(out, text, margin_x, margin_y, area_w, area_h,
+        draw_centered_text(out, c, text, margin_x, margin_y, area_w, area_h,
                            bold, c->end_line, area_h);
     }
     return 0;
@@ -1262,13 +1298,13 @@ static int build_barcode_label(const Config *c, const char *text,
             int tw = canvas_text_width(prefix, prefix_size, 0);
             int tx = cx - tw / 2;
             if (tx < 0) tx = 0;
-            canvas_draw_text(out, tx, y0, prefix, prefix_size, 0);
+            draw_text_cfg(out, c, tx, y0, prefix, prefix_size, 0);
         }
         if (suffix[0]) {
             int tw = canvas_text_width(suffix, suffix_size, 1);
             int tx = cx - tw / 2;
             if (tx < 0) tx = 0;
-            canvas_draw_text(out, tx, y0 + ph + line_gap, suffix, suffix_size, 1);
+            draw_text_cfg(out, c, tx, y0 + ph + line_gap, suffix, suffix_size, 1);
         }
     }
     return 0;

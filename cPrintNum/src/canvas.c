@@ -396,6 +396,79 @@ void canvas_draw_text(Canvas *c, int x, int y, const char *text, int pixel_size,
     }
 }
 
+static int canvas_get_pixel_raw(const Canvas *c, int x, int y) {
+    if (!c || !c->pixels || x < 0 || y < 0 || x >= c->width_px || y >= c->height_px)
+        return 0;
+    return (c->pixels[(size_t)y * (size_t)c->stride + (size_t)(x >> 3)] >>
+            (7 - (x & 7))) & 1;
+}
+
+void canvas_draw_text_checker(Canvas *c, int x, int y, const char *text,
+                              int pixel_size, int bold, int cell_px,
+                              int outline_px) {
+    if (!c || !c->pixels || !text || *text == '\0')
+        return;
+    if (cell_px <= 0) {
+        canvas_draw_text(c, x, y, text, pixel_size, bold);
+        return;
+    }
+    int tw = canvas_text_width(text, pixel_size, bold);
+    int th = canvas_text_height(pixel_size);
+    if (tw <= 0 || th <= 0)
+        return;
+    if (outline_px < 0)
+        outline_px = 0;
+    if (outline_px > 32)
+        outline_px = 32;
+
+    Canvas tmp;
+    if (canvas_init(&tmp, tw, th) != 0) {
+        canvas_draw_text(c, x, y, text, pixel_size, bold);
+        return;
+    }
+    canvas_draw_text(&tmp, 0, 0, text, pixel_size, bold);
+
+    for (int yy = 0; yy < th; yy++) {
+        for (int xx = 0; xx < tw; xx++) {
+            if (!canvas_get_pixel_raw(&tmp, xx, yy))
+                continue;
+            int ax = x + xx;
+            int ay = y + yy;
+            int draw_black = 1;
+            if (outline_px > 0) {
+                int is_edge = 0;
+                for (int dy = -outline_px; dy <= outline_px && !is_edge; dy++) {
+                    for (int dx = -outline_px; dx <= outline_px; dx++) {
+                        int nx = xx + dx;
+                        int ny = yy + dy;
+                        if (nx < 0 || ny < 0 || nx >= tw || ny >= th ||
+                            !canvas_get_pixel_raw(&tmp, nx, ny)) {
+                            is_edge = 1;
+                            break;
+                        }
+                    }
+                }
+                if (is_edge)
+                    draw_black = 1;
+                else {
+                    int cx = ax >= 0 ? ax / cell_px : 0;
+                    int cy = ay >= 0 ? ay / cell_px : 0;
+                    if (((cx + cy) & 1) == 0)
+                        draw_black = 0;
+                }
+            } else {
+                int cx = ax >= 0 ? ax / cell_px : 0;
+                int cy = ay >= 0 ? ay / cell_px : 0;
+                if (((cx + cy) & 1) == 0)
+                    draw_black = 0;
+            }
+            if (draw_black)
+                canvas_set_pixel(c, ax, ay, 1);
+        }
+    }
+    canvas_free(&tmp);
+}
+
 int canvas_text_width(const char *text, int pixel_size, int bold) {
     int count = text_char_count(text);
     if (count <= 0)
