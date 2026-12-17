@@ -1859,7 +1859,7 @@ static void run_server(void) {
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = htonl((uint32_t)0x7f000001UL); /* 127.0.0.1 */
     addr.sin_port = htons(DEFAULT_PORT);
     set_reuseaddr(listener);
 
