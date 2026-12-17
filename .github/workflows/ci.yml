@@ -211,6 +211,60 @@ jobs:
           }
 
   # ---------------------------------------------------------------------------
+  tspl-linux:
+    name: "TSPL (Linux: тесты, smoke, кросс-сборка Windows)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Зависимости (gcc, curl, mingw-w64)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc curl mingw-w64 >/dev/null
+
+      - name: Юнит-тест ядра (без транспорта)
+        working-directory: cPrintNum
+        run: |
+          gcc -O2 -Wall -Wextra -Werror -Isrc src/qr.c src/canvas.c src/tspl.c tests/test_core.c -o /tmp/test_core
+          /tmp/test_core
+
+      - name: Smoke TSPL (CLI + HTTP)
+        run: sh cPrintNum/tests/smoke_tspl.sh
+
+      - name: Кросс-сборка Windows (MinGW-w64)
+        working-directory: cPrintNum
+        run: CC=x86_64-w64-mingw32-gcc ./build_win.sh
+
+      - name: Проверка dist/printnum-win7.exe
+        working-directory: cPrintNum
+        run: |
+          test -f dist/printnum-win7.exe
+          ls -l dist/printnum-win7.exe
+
+  # ---------------------------------------------------------------------------
+  tspl-macos:
+    name: "TSPL (macOS: build_mac + тест ядра)"
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Сборка macOS (clang, IOKit/CoreFoundation/cups)
+        working-directory: cPrintNum
+        run: ./build_mac.sh
+
+      - name: Проверка dist/printnum-mac
+        working-directory: cPrintNum
+        run: |
+          test -f dist/printnum-mac
+          ls -l dist/printnum-mac
+
+      - name: Юнит-тест ядра (без транспорта)
+        working-directory: cPrintNum
+        run: |
+          clang -O2 -Wall -Wextra -Isrc src/qr.c src/canvas.c src/tspl.c tests/test_core.c -o /tmp/test_core
+          /tmp/test_core
+
+  # ---------------------------------------------------------------------------
   extension:
     name: Расширение (tsc + WXT)
     runs-on: ubuntu-latest

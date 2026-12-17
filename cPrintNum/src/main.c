@@ -1,0 +1,2045 @@
+// PrintNum cross-platform service (Windows / macOS / Linux).
+//
+// HTTP API (127.0.0.1:5000, single-threaded accept loop):
+//   GET  /                  -> {"status": true}
+//   GET  /config            -> full config + "features"
+//   GET  /papers            -> {"papers":[...]}
+//   GET  /listPrinters      -> {"listPrinters":[...]}
+//   GET  /status-printer    -> {"printerOnline": true|false}
+//   GET  /service           -> {"installed": false}
+//   POST /config            -> partial JSON, returns full config + features
+//   POST /print-number      -> text "OK" ({"text":"163-1","qr":"ii..."} )
+//   POST /print             -> alias of /print-number (plan compatibility)
+//   POST /print-barcode     -> text "OK" ({"text":"ii..."} )
+//   POST /service/install   -> {"ok": true}       (stub, no real autostart)
+//   POST /service/uninstall -> {"ok": true}       (stub)
+//   OPTIONS *               -> 204 + CORS headers
+//
+// CLI:
+//   --tspl-dump <text> <qr|-> <out.tspl>
+//   --pbm <text> <qr|-> <out.pbm>
+//   --list-printers
+//   (no args or --service)  -> run HTTP server
+//
+// Config directory:
+//   Windows: %APPDATA%\PrintNum
+//   macOS:   ~/Library/Application Support/PrintNum
+//   Linux:   ~/.config/PrintNum
+//   Override: PRINTNUM_CONFIG_DIR (used as-is).
+// Log: <config dir>/log.txt
+
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <errno.h>
+#endif
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <time.h>
+
+#include "qr.h"
+#include "canvas.h"
+#include "tspl.h"
+#include "transport.h"
+
+#define DEFAULT_PORT 5000
+#define MAX_PAPERS   16
+#define JSON_CAP     32768
+#define BODY_MAX     8192
+#define HEADER_MAX   8192
+#define REQ_MAX      (HEADER_MAX + BODY_MAX + 1)
+#define PATH_CAP     1024
+
+#ifdef _WIN32
+typedef SOCKET pn_socket_t;
+#define PN_INVALID_SOCKET INVALID_SOCKET
+#define pn_closesocket closesocket
+#define PN_PATH_SEP '\\'
+#else
+typedef int pn_socket_t;
+#define PN_INVALID_SOCKET (-1)
+#define pn_closesocket close
+#define PN_PATH_SEP '/'
+#endif
+
+// ============================================================
+// Small string / buffer helpers
+// ============================================================
+
+static void str_copy(char *dst, size_t cap, const char *src) {
+    size_t i = 0;
+    if (cap == 0) return;
+    if (src) {
+        for (; i + 1 < cap && src[i]; i++) dst[i] = src[i];
+    }
+    dst[i] = 0;
+}
+
+static void str_append(char *dst, size_t cap, const char *src) {
+    size_t n, i = 0;
+    if (cap == 0 || !src) return;
+    n = strlen(dst);
+    if (n >= cap) return;
+    for (; n + i + 1 < cap && src[i]; i++) dst[n + i] = src[i];
+    dst[n + i] = 0;
+}
+
+static void str_append_char(char *dst, size_t cap, char ch) {
+    size_t n;
+    if (cap == 0) return;
+    n = strlen(dst);
+    if (n + 1 < cap) {
+        dst[n] = ch;
+        dst[n + 1] = 0;
+    }
+}
+
+static void append_uint(char *dst, size_t cap, unsigned long long v) {
+    char rev[32];
+    size_t n = 0;
+    if (v == 0) {
+        str_append_char(dst, cap, '0');
+        return;
+    }
+    while (v > 0 && n < sizeof(rev)) {
+        rev[n++] = (char)('0' + (int)(v % 10ULL));
+        v /= 10ULL;
+    }
+    while (n > 0) {
+        n--;
+        str_append_char(dst, cap, rev[n]);
+    }
+}
+
+static void append_uint_pad(char *dst, size_t cap, unsigned long long v, int width) {
+    char tmp[32];
+    int n = 0;
+    if (v == 0) {
+        tmp[n++] = '0';
+    } else {
+        char rev[32];
+        int r = 0;
+        while (v > 0 && r < (int)sizeof(rev)) {
+            rev[r++] = (char)('0' + (int)(v % 10ULL));
+            v /= 10ULL;
+        }
+        while (r > 0) tmp[n++] = rev[--r];
+    }
+    for (int i = n; i < width; i++) str_append_char(dst, cap, '0');
+    for (int i = 0; i < n; i++) str_append_char(dst, cap, tmp[i]);
+}
+
+static void append_ll(char *dst, size_t cap, long long v) {
+    int neg = v < 0;
+    unsigned long long uv;
+    if (neg) {
+        uv = (unsigned long long)(-(v + 1)) + 1ULL;
+        str_append_char(dst, cap, '-');
+    } else {
+        uv = (unsigned long long)v;
+    }
+    append_uint(dst, cap, uv);
+}
+
+static int ascii_ieq_n(const char *a, const char *b, int n) {
+    int i;
+    for (i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+
+// ============================================================
+// JSON writer buffer
+// ============================================================
+
+typedef struct {
+    char *buf;
+    size_t cap;
+    size_t len;
+} Jb;
+
+static void jb_init(Jb *j, char *buf, size_t cap) {
+    j->buf = buf;
+    j->cap = cap;
+    j->len = 0;
+    if (cap > 0) buf[0] = 0;
+}
+
+static void jb_putc(Jb *j, char c) {
+    if (j->len + 1 < j->cap) {
+        j->buf[j->len++] = c;
+        j->buf[j->len] = 0;
+    }
+}
+
+static void jb_puts(Jb *j, const char *s) {
+    while (*s) jb_putc(j, *s++);
+}
+
+static void jb_put_json_str(Jb *j, const char *s) {
+    static const char hex[] = "0123456789abcdef";
+    const unsigned char *p = (const unsigned char *)s;
+    jb_putc(j, '"');
+    for (; *p; p++) {
+        unsigned char c = *p;
+        switch (c) {
+            case '"':  jb_puts(j, "\\\""); break;
+            case '\\': jb_puts(j, "\\\\"); break;
+            case '\b': jb_puts(j, "\\b"); break;
+            case '\f': jb_puts(j, "\\f"); break;
+            case '\n': jb_puts(j, "\\n"); break;
+            case '\r': jb_puts(j, "\\r"); break;
+            case '\t': jb_puts(j, "\\t"); break;
+            default:
+                if (c < 0x20) {
+                    char esc[7];
+                    esc[0] = '\\';
+                    esc[1] = 'u';
+                    esc[2] = '0';
+                    esc[3] = '0';
+                    esc[4] = hex[(c >> 4) & 0x0F];
+                    esc[5] = hex[c & 0x0F];
+                    esc[6] = 0;
+                    jb_puts(j, esc);
+                } else {
+                    jb_putc(j, (char)c);
+                }
+                break;
+        }
+    }
+    jb_putc(j, '"');
+}
+
+static void jb_put_bool(Jb *j, int v) {
+    jb_puts(j, v ? "true" : "false");
+}
+
+static void jb_put_ll(Jb *j, long long v) {
+    char tmp[32];
+    tmp[0] = 0;
+    append_ll(tmp, sizeof(tmp), v);
+    jb_puts(j, tmp);
+}
+
+// ============================================================
+// Mini JSON reader (UTF-8 char)
+// ============================================================
+
+static const char *json_key(const char *json, const char *key) {
+    size_t klen;
+    const char *p;
+    if (!json || !key) return NULL;
+    klen = strlen(key);
+    for (p = json; *p; p++) {
+        size_t i;
+        const char *q;
+        if (*p != '"') continue;
+        for (i = 0; i < klen; i++) {
+            if (p[1 + i] != key[i]) break;
+        }
+        if (i != klen || p[1 + klen] != '"') continue;
+        q = p + 1 + klen + 1;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q != ':') continue;
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        return q;
+    }
+    return NULL;
+}
+
+static int json_hex4(const char *p, unsigned *out) {
+    unsigned v = 0;
+    int k;
+    for (k = 0; k < 4; k++) {
+        char h = p[k];
+        unsigned d;
+        if (!h) return 0;
+        if (h >= '0' && h <= '9') d = (unsigned)(h - '0');
+        else if (h >= 'a' && h <= 'f') d = (unsigned)(h - 'a' + 10);
+        else if (h >= 'A' && h <= 'F') d = (unsigned)(h - 'A' + 10);
+        else return 0;
+        v = v * 16u + d;
+    }
+    *out = v;
+    return 1;
+}
+
+// Parses a JSON string starting at *pp (which must point at '"').
+// Writes UTF-8 into out (NUL-terminated) and advances *pp past closing quote.
+static int parse_json_string(const char **pp, char *out, size_t cap) {
+    const char *p = *pp;
+    size_t n = 0;
+    if (!p || *p != '"' || cap == 0) return 0;
+    p++;
+    while (*p) {
+        unsigned char bytes[4];
+        size_t blen = 0;
+        if (*p == '"') {
+            out[n] = 0;
+            *pp = p + 1;
+            return 1;
+        }
+        if (*p == '\\') {
+            char e = p[1];
+            if (!e) return 0;
+            p += 2;
+            switch (e) {
+                case '\\': bytes[0] = '\\'; blen = 1; break;
+                case '"':  bytes[0] = '"';  blen = 1; break;
+                case '/':  bytes[0] = '/';  blen = 1; break;
+                case 'b':  bytes[0] = '\b'; blen = 1; break;
+                case 'f':  bytes[0] = '\f'; blen = 1; break;
+                case 'n':  bytes[0] = '\n'; blen = 1; break;
+                case 'r':  bytes[0] = '\r'; blen = 1; break;
+                case 't':  bytes[0] = '\t'; blen = 1; break;
+                case 'u': {
+                    unsigned cp = 0;
+                    if (!json_hex4(p, &cp)) return 0;
+                    p += 4;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        unsigned lo = 0;
+                        if (p[0] == '\\' && p[1] == 'u' &&
+                            json_hex4(p + 2, &lo) &&
+                            lo >= 0xDC00u && lo <= 0xDFFFu) {
+                            cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                            p += 6;
+                        } else {
+                            return 0;
+                        }
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        return 0;
+                    }
+                    if (cp == 0) return 0; // can't store embedded NUL in C string
+                    if (cp < 0x80u) {
+                        bytes[0] = (unsigned char)cp;
+                        blen = 1;
+                    } else if (cp < 0x800u) {
+                        bytes[0] = (unsigned char)(0xC0u | (cp >> 6));
+                        bytes[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
+                        blen = 2;
+                    } else if (cp < 0x10000u) {
+                        bytes[0] = (unsigned char)(0xE0u | (cp >> 12));
+                        bytes[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+                        bytes[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
+                        blen = 3;
+                    } else {
+                        bytes[0] = (unsigned char)(0xF0u | (cp >> 18));
+                        bytes[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+                        bytes[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+                        bytes[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
+                        blen = 4;
+                    }
+                    break;
+                }
+                default: bytes[0] = (unsigned char)e; blen = 1; break;
+            }
+        } else {
+            bytes[0] = (unsigned char)*p++;
+            blen = 1;
+        }
+        if (n + blen >= cap) return 0;
+        memcpy(out + n, bytes, blen);
+        n += blen;
+    }
+    return 0; // unterminated string
+}
+
+static int json_str(const char *json, const char *key, char *out, size_t cap) {
+    const char *p = json_key(json, key);
+    if (!p || *p != '"' || cap == 0) return 0;
+    return parse_json_string(&p, out, cap);
+}
+
+static int json_bool(const char *json, const char *key, int *out) {
+    const char *p = json_key(json, key);
+    if (!p) return 0;
+    if (strncmp(p, "true", 4) == 0) {
+        char d = p[4];
+        if (d == 0 || d == ',' || d == '}' || d == ']' ||
+            d == ' ' || d == '\t' || d == '\r' || d == '\n') {
+            *out = 1;
+            return 1;
+        }
+        return 0;
+    }
+    if (strncmp(p, "false", 5) == 0) {
+        char d = p[5];
+        if (d == 0 || d == ',' || d == '}' || d == ']' ||
+            d == ' ' || d == '\t' || d == '\r' || d == '\n') {
+            *out = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int json_long(const char *json, const char *key, long *out) {
+    const char *p = json_key(json, key);
+    long long v = 0;
+    int quoted = 0;
+    const long long lim = 2147483647LL;
+    if (!p) return 0;
+    if (*p == '"') {
+        quoted = 1;
+        p++;
+    }
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') {
+        int d = (int)(*p - '0');
+        if (v > (lim - d) / 10) return 0;
+        v = v * 10 + d;
+        p++;
+    }
+    if (quoted) {
+        if (*p != '"') return 0;
+        p++;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p && *p != ',' && *p != '}' && *p != ']' && *p != '"') return 0;
+    *out = (long)v;
+    return 1;
+}
+
+// ============================================================
+// Config
+// ============================================================
+
+typedef struct {
+    char printer[256];
+    char paper[32];
+    int id_num;
+    int end_line;
+    int hybrid;
+    int checker;
+    long checker_mm_x10;
+    int outline;
+    long outline_mm_x100;
+    long expand;
+    int running;
+    int qr_with_number;
+    long qr_module_px;
+    char printer_mode[16];
+    long label_gap_mm_x10;
+    long raw_x_offset_mm_x10;
+    char raw_transport[16];
+    char raw_host[64];
+    long raw_port;
+    char raw_init_hex[256];
+    char preview_dir[PATH_CAP];
+    char papers[MAX_PAPERS][32];
+    int papers_count;
+} Config;
+
+static Config g_cfg;
+
+static void cfg_defaults(Config *c) {
+    static const char *def[] = {
+        "43*25", "30*20", "40*30", "50*70",
+        "58*40", "60*40", "75*120", "100*150"
+    };
+    memset(c, 0, sizeof(*c));
+    str_copy(c->paper, sizeof(c->paper), "43*25");
+    c->id_num = 0;
+    c->end_line = 0;
+    c->hybrid = 0;
+    c->checker = 1;
+    c->checker_mm_x10 = 10;
+    c->outline = 1;
+    c->outline_mm_x100 = 5;
+    c->expand = 500;
+    c->running = 1;
+    c->qr_with_number = 1;
+    c->qr_module_px = 3;
+    str_copy(c->printer_mode, sizeof(c->printer_mode), "gdi");
+    c->label_gap_mm_x10 = 20; /* 2 mm default for TSPL GAP */
+    c->raw_x_offset_mm_x10 = 0;
+    str_copy(c->raw_transport, sizeof(c->raw_transport), "spooler");
+    c->raw_host[0] = 0;
+    c->raw_port = 9100;
+    c->raw_init_hex[0] = 0;
+    c->preview_dir[0] = 0;
+    c->papers_count = 8;
+    for (int i = 0; i < c->papers_count; i++) {
+        str_copy(c->papers[i], sizeof(c->papers[i]), def[i]);
+    }
+}
+
+static int json_papers(const char *json, Config *c) {
+    const char *p = json_key(json, "papers");
+    int count = 0;
+    if (!p || *p != '[') return 0;
+    p++;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
+        if (*p == ']' || !*p) break;
+        if (*p == '"') {
+            const char *q = p;
+            if (count >= MAX_PAPERS) {
+                char dummy[32];
+                if (!parse_json_string(&q, dummy, sizeof(dummy))) break;
+                p = q;
+                continue;
+            }
+            if (!parse_json_string(&q, c->papers[count], sizeof(c->papers[count]))) break;
+            p = q;
+            count++;
+        } else {
+            p++;
+        }
+    }
+    if (count > 0) c->papers_count = count;
+    return 1;
+}
+
+static void apply_config_json(const char *json, Config *c) {
+    char tmp[PATH_CAP];
+    long v;
+
+    if (json_str(json, "printer", tmp, sizeof(c->printer)))
+        str_copy(c->printer, sizeof(c->printer), tmp);
+    if (json_str(json, "paper", tmp, sizeof(c->paper)))
+        str_copy(c->paper, sizeof(c->paper), tmp);
+    json_bool(json, "idNum", &c->id_num);
+    json_bool(json, "endLine", &c->end_line);
+    json_bool(json, "hybrid", &c->hybrid);
+    json_bool(json, "checker", &c->checker);
+    v = c->checker_mm_x10;
+    if (json_long(json, "checkerMm", &v)) {
+        if (v < 1) v = 1;
+        if (v > 5000) v = 5000;
+        c->checker_mm_x10 = v;
+    }
+    json_bool(json, "outline", &c->outline);
+    v = c->outline_mm_x100;
+    if (json_long(json, "outlineMm", &v)) {
+        if (v < 0) v = 0;
+        if (v > 5000) v = 5000;
+        c->outline_mm_x100 = v;
+    }
+    json_bool(json, "running", &c->running);
+    json_bool(json, "qrWithNumber", &c->qr_with_number);
+    v = c->qr_module_px;
+    if (json_long(json, "qrModulePx", &v)) {
+        if (v < 0) v = 0;
+        if (v > 8) v = 8;
+        c->qr_module_px = v;
+    }
+    if (json_str(json, "printerMode", tmp, sizeof(c->printer_mode)))
+        str_copy(c->printer_mode, sizeof(c->printer_mode), tmp);
+    if (json_str(json, "rawTransport", tmp, sizeof(c->raw_transport)))
+        str_copy(c->raw_transport, sizeof(c->raw_transport), tmp);
+    if (json_str(json, "rawHost", tmp, sizeof(c->raw_host)))
+        str_copy(c->raw_host, sizeof(c->raw_host), tmp);
+    if (json_str(json, "rawInitHex", tmp, sizeof(c->raw_init_hex)))
+        str_copy(c->raw_init_hex, sizeof(c->raw_init_hex), tmp);
+    if (json_str(json, "previewDir", tmp, sizeof(c->preview_dir)))
+        str_copy(c->preview_dir, sizeof(c->preview_dir), tmp);
+    v = c->label_gap_mm_x10;
+    if (json_long(json, "labelGapMm", &v)) {
+        if (v < 0) v = 0;
+        if (v > 5000) v = 5000;
+        c->label_gap_mm_x10 = v;
+    }
+    v = c->raw_x_offset_mm_x10;
+    if (json_long(json, "rawXOffsetMm", &v)) {
+        if (v < 0) v = 0;
+        if (v > 5000) v = 5000;
+        c->raw_x_offset_mm_x10 = v;
+    }
+    v = c->raw_port;
+    if (json_long(json, "rawPort", &v) && v >= 1 && v <= 65535) c->raw_port = v;
+    v = c->expand;
+    if (json_long(json, "expand", &v)) {
+        if (v < 1) v = 1;
+        if (v > 1000000000L) v = 1000000000L;
+        c->expand = v;
+    }
+    json_papers(json, c);
+}
+
+static void cfg_to_json_jb(Jb *j, const Config *c, int with_features) {
+    jb_puts(j, "{\"printer\":"); jb_put_json_str(j, c->printer);
+    jb_puts(j, ",\"paper\":"); jb_put_json_str(j, c->paper);
+    jb_puts(j, ",\"idNum\":"); jb_put_bool(j, c->id_num);
+    jb_puts(j, ",\"endLine\":"); jb_put_bool(j, c->end_line);
+    jb_puts(j, ",\"hybrid\":"); jb_put_bool(j, c->hybrid);
+    jb_puts(j, ",\"checker\":"); jb_put_bool(j, c->checker);
+    jb_puts(j, ",\"checkerMm\":"); jb_put_ll(j, c->checker_mm_x10);
+    jb_puts(j, ",\"outline\":"); jb_put_bool(j, c->outline);
+    jb_puts(j, ",\"outlineMm\":"); jb_put_ll(j, c->outline_mm_x100);
+    jb_puts(j, ",\"expand\":"); jb_put_ll(j, c->expand);
+    jb_puts(j, ",\"running\":"); jb_put_bool(j, c->running);
+    jb_puts(j, ",\"qrWithNumber\":"); jb_put_bool(j, c->qr_with_number);
+    jb_puts(j, ",\"qrModulePx\":"); jb_put_ll(j, c->qr_module_px);
+    jb_puts(j, ",\"printerMode\":"); jb_put_json_str(j, c->printer_mode);
+    jb_puts(j, ",\"rawTransport\":"); jb_put_json_str(j, c->raw_transport);
+    jb_puts(j, ",\"rawHost\":"); jb_put_json_str(j, c->raw_host);
+    jb_puts(j, ",\"rawInitHex\":"); jb_put_json_str(j, c->raw_init_hex);
+    jb_puts(j, ",\"previewDir\":"); jb_put_json_str(j, c->preview_dir);
+    jb_puts(j, ",\"labelGapMm\":"); jb_put_ll(j, c->label_gap_mm_x10);
+    jb_puts(j, ",\"rawXOffsetMm\":"); jb_put_ll(j, c->raw_x_offset_mm_x10);
+    jb_puts(j, ",\"rawPort\":"); jb_put_ll(j, c->raw_port);
+    jb_puts(j, ",\"papers\":[");
+    for (int i = 0; i < c->papers_count; i++) {
+        if (i) jb_putc(j, ',');
+        jb_put_json_str(j, c->papers[i]);
+    }
+    jb_puts(j, "]");
+    if (with_features) {
+        jb_puts(j, ",\"features\":[\"shelf-dash\",\"qr-number\","
+                   "\"qr-module-px\",\"tspl-raw\"]");
+    }
+    jb_puts(j, "}");
+}
+
+// ============================================================
+// Platform filesystem helpers (UTF-8 paths; UTF-16 on Windows)
+// ============================================================
+
+#ifdef _WIN32
+static int utf8_to_wide(const char *src, wchar_t *dst, int dst_cap) {
+    int n;
+    if (!src || dst_cap <= 0) return -1;
+    n = MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, dst_cap);
+    if (n <= 0) return -1;
+    dst[dst_cap - 1] = 0;
+    return 0;
+}
+
+static int wide_to_utf8(const wchar_t *src, char *dst, int dst_cap) {
+    int n;
+    if (!src || dst_cap <= 0) return -1;
+    n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, dst_cap, NULL, NULL);
+    if (n <= 0) return -1;
+    dst[dst_cap - 1] = 0;
+    return 0;
+}
+#endif
+
+static void get_config_dir(char *out, size_t cap) {
+    const char *env = getenv("PRINTNUM_CONFIG_DIR");
+    if (env && env[0]) {
+        str_copy(out, cap, env);
+        return;
+    }
+#ifdef _WIN32
+    {
+        wchar_t wapp[PATH_CAP];
+        DWORD n = GetEnvironmentVariableW(L"APPDATA", wapp, (DWORD)PATH_CAP);
+        if (n > 0 && n < (DWORD)PATH_CAP) {
+            char app[PATH_CAP];
+            if (wide_to_utf8(wapp, app, (int)sizeof(app)) == 0) {
+                str_copy(out, cap, app);
+                str_append(out, cap, "\\PrintNum");
+                return;
+            }
+        }
+        str_copy(out, cap, "PrintNum");
+    }
+#elif defined(__APPLE__)
+    {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            str_copy(out, cap, home);
+            str_append(out, cap, "/Library/Application Support/PrintNum");
+        } else {
+            str_copy(out, cap, "./PrintNum");
+        }
+    }
+#else
+    {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            str_copy(out, cap, home);
+            str_append(out, cap, "/.config/PrintNum");
+        } else {
+            str_copy(out, cap, "./PrintNum");
+        }
+    }
+#endif
+}
+
+static void join_path(char *out, size_t cap, const char *dir, const char *name) {
+    size_t n;
+    str_copy(out, cap, dir);
+    n = strlen(out);
+    if (n > 0 && out[n - 1] != '/' && out[n - 1] != '\\') {
+        str_append_char(out, cap, PN_PATH_SEP);
+    }
+    str_append(out, cap, name);
+}
+
+static int mkdir_p(const char *path) {
+#ifdef _WIN32
+    wchar_t wpath[PATH_CAP];
+    size_t len;
+    if (!path || !path[0]) return -1;
+    if (utf8_to_wide(path, wpath, (int)(sizeof(wpath) / sizeof(wpath[0]))) != 0)
+        return -1;
+    len = 0;
+    while (wpath[len]) len++;
+    while (len > 1 && (wpath[len - 1] == L'\\' || wpath[len - 1] == L'/')) {
+        wpath[--len] = 0;
+    }
+    for (size_t i = 1; i < len; i++) {
+        if (wpath[i] == L'\\' || wpath[i] == L'/') {
+            wchar_t saved = wpath[i];
+            wpath[i] = 0;
+            if (!(i == 2 && wpath[1] == L':') && wpath[0] != 0) {
+                if (!CreateDirectoryW(wpath, NULL)) {
+                    DWORD e = GetLastError();
+                    if (e != ERROR_ALREADY_EXISTS && e != ERROR_ACCESS_DENIED) {
+                        wpath[i] = saved;
+                        return -1;
+                    }
+                }
+            }
+            wpath[i] = saved;
+        }
+    }
+    if (wpath[0] != 0 && !CreateDirectoryW(wpath, NULL)) {
+        DWORD e = GetLastError();
+        if (e != ERROR_ALREADY_EXISTS && e != ERROR_ACCESS_DENIED) return -1;
+    }
+    return 0;
+#else
+    char tmp[PATH_CAP];
+    size_t len;
+    if (!path || !path[0]) return -1;
+    str_copy(tmp, sizeof(tmp), path);
+    len = strlen(tmp);
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = 0;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    return 0;
+#endif
+}
+
+static int read_text_file(const char *path, char *out, size_t cap) {
+#ifdef _WIN32
+    wchar_t wpath[PATH_CAP];
+    HANDLE h;
+    DWORD got = 0;
+    BOOL ok;
+    if (cap == 0) return -1;
+    if (utf8_to_wide(path, wpath, (int)(sizeof(wpath) / sizeof(wpath[0]))) != 0)
+        return -1;
+    h = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    ok = ReadFile(h, out, (DWORD)(cap - 1), &got, NULL);
+    CloseHandle(h);
+    if (!ok || got > cap - 1) return -1;
+    out[got] = 0;
+    return 0;
+#else
+    FILE *f;
+    size_t got;
+    if (cap == 0) return -1;
+    f = fopen(path, "rb");
+    if (!f) return -1;
+    got = fread(out, 1, cap - 1, f);
+    out[got] = 0;
+    fclose(f);
+    return 0;
+#endif
+}
+
+static int write_bytes_file(const char *path, const void *data, size_t len) {
+#ifdef _WIN32
+    wchar_t wpath[PATH_CAP];
+    HANDLE h;
+    const unsigned char *p = (const unsigned char *)data;
+    size_t off = 0;
+    if (utf8_to_wide(path, wpath, (int)(sizeof(wpath) / sizeof(wpath[0]))) != 0)
+        return -1;
+    h = CreateFileW(wpath, GENERIC_WRITE, 0, NULL,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    while (off < len) {
+        DWORD chunk = (DWORD)((len - off) > 65536u ? 65536u : (len - off));
+        DWORD wrote = 0;
+        if (!WriteFile(h, p + off, chunk, &wrote, NULL) || wrote == 0) {
+            CloseHandle(h);
+            return -1;
+        }
+        off += wrote;
+    }
+    CloseHandle(h);
+    return 0;
+#else
+    FILE *f = fopen(path, "wb");
+    size_t wrote;
+    if (!f) return -1;
+    wrote = len ? fwrite(data, 1, len, f) : 0;
+    if (fclose(f) != 0) return -1;
+    return wrote == len ? 0 : -1;
+#endif
+}
+
+static int write_text_file(const char *path, const char *text) {
+    return write_bytes_file(path, text, strlen(text));
+}
+
+static int append_bytes_file(const char *path, const void *data, size_t len) {
+#ifdef _WIN32
+    wchar_t wpath[PATH_CAP];
+    HANDLE h;
+    const unsigned char *p = (const unsigned char *)data;
+    size_t off = 0;
+    if (utf8_to_wide(path, wpath, (int)(sizeof(wpath) / sizeof(wpath[0]))) != 0)
+        return -1;
+    h = CreateFileW(wpath, FILE_APPEND_DATA, FILE_SHARE_READ, NULL,
+                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    while (off < len) {
+        DWORD chunk = (DWORD)((len - off) > 65536u ? 65536u : (len - off));
+        DWORD wrote = 0;
+        if (!WriteFile(h, p + off, chunk, &wrote, NULL) || wrote == 0) {
+            CloseHandle(h);
+            return -1;
+        }
+        off += wrote;
+    }
+    CloseHandle(h);
+    return 0;
+#else
+    FILE *f = fopen(path, "ab");
+    size_t wrote;
+    if (!f) return -1;
+    wrote = len ? fwrite(data, 1, len, f) : 0;
+    if (fclose(f) != 0) return -1;
+    return wrote == len ? 0 : -1;
+#endif
+}
+
+static void log_line(const char *msg) {
+    char dir[PATH_CAP];
+    char path[PATH_CAP + 32];
+    char line[1200];
+    unsigned long hr = 0, mn = 0, sc = 0, day = 0, mon = 0, yr = 0;
+    if (!msg) msg = "";
+    get_config_dir(dir, sizeof(dir));
+    if (!dir[0]) return;
+    (void)mkdir_p(dir);
+    join_path(path, sizeof(path), dir, "log.txt");
+#ifdef _WIN32
+    {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        yr = st.wYear; mon = st.wMonth; day = st.wDay;
+        hr = st.wHour; mn = st.wMinute; sc = st.wSecond;
+    }
+#else
+    {
+        time_t now = time(NULL);
+        struct tm tmv;
+        if (localtime_r(&now, &tmv)) {
+            yr = (unsigned long)(tmv.tm_year + 1900);
+            mon = (unsigned long)(tmv.tm_mon + 1);
+            day = (unsigned long)tmv.tm_mday;
+            hr = (unsigned long)tmv.tm_hour;
+            mn = (unsigned long)tmv.tm_min;
+            sc = (unsigned long)tmv.tm_sec;
+        }
+    }
+#endif
+    line[0] = 0;
+    str_append_char(line, sizeof(line), '[');
+    append_uint_pad(line, sizeof(line), day, 2);
+    str_append_char(line, sizeof(line), '.');
+    append_uint_pad(line, sizeof(line), mon, 2);
+    str_append_char(line, sizeof(line), '.');
+    append_uint_pad(line, sizeof(line), yr, 4);
+    str_append_char(line, sizeof(line), ' ');
+    append_uint_pad(line, sizeof(line), hr, 2);
+    str_append_char(line, sizeof(line), ':');
+    append_uint_pad(line, sizeof(line), mn, 2);
+    str_append_char(line, sizeof(line), ':');
+    append_uint_pad(line, sizeof(line), sc, 2);
+    str_append(line, sizeof(line), "] ");
+    str_append(line, sizeof(line), msg);
+    str_append(line, sizeof(line), "\r\n");
+    (void)append_bytes_file(path, line, strlen(line));
+}
+
+static void cfg_path(char *out, size_t cap) {
+    char dir[PATH_CAP];
+    get_config_dir(dir, sizeof(dir));
+    join_path(out, cap, dir, "config.json");
+}
+
+static void cfg_load(void) {
+    char path[PATH_CAP];
+    static char json[JSON_CAP];
+    cfg_defaults(&g_cfg);
+    cfg_path(path, sizeof(path));
+    if (read_text_file(path, json, sizeof(json)) != 0) {
+        log_line("cfg_load: failed to read config.json (using defaults)");
+        return;
+    }
+    apply_config_json(json, &g_cfg);
+}
+
+static int cfg_save(void) {
+    char path[PATH_CAP];
+    char dir[PATH_CAP];
+    static char json[JSON_CAP];
+    Jb jb;
+    char tmp_path[PATH_CAP];
+    get_config_dir(dir, sizeof(dir));
+    (void)mkdir_p(dir);
+    cfg_path(tmp_path, sizeof(tmp_path));
+    str_copy(path, sizeof(path), tmp_path);
+    jb_init(&jb, json, sizeof(json));
+    cfg_to_json_jb(&jb, &g_cfg, 0);
+    return write_text_file(path, json);
+}
+
+// ============================================================
+// Paper / label layout
+// ============================================================
+
+typedef struct {
+    int has_qr;
+    int qr_size;       // modules per side (without quiet zone)
+    int qr_module_px;
+    int qr_side_px;    // (qr_size + 8) * qr_module_px
+} LabelInfo;
+
+static int parse_paper(const char *s, int *w_mm, int *h_mm) {
+    int wv = 0, hv = 0;
+    const char *p = s;
+    if (!s) return 0;
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') {
+        wv = wv * 10 + (int)(*p - '0');
+        if (wv > 500) return 0;
+        p++;
+    }
+    if (*p != '*') return 0;
+    p++;
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') {
+        hv = hv * 10 + (int)(*p - '0');
+        if (hv > 500) return 0;
+        p++;
+    }
+    if (*p != 0) return 0;
+    if (wv < 1 || hv < 1 || wv > 500 || hv > 500) return 0;
+    *w_mm = wv;
+    *h_mm = hv;
+    return 1;
+}
+
+static int paper_to_px(const Config *c, int *w_px, int *h_px,
+                       int *w_mm, int *h_mm) {
+    int wm = 0, hm = 0, wp, hp;
+    if (!parse_paper(c->paper, &wm, &hm)) return -1;
+    wp = (int)((double)wm * 203.0 / 25.4 + 0.5);
+    hp = (int)((double)hm * 203.0 / 25.4 + 0.5);
+    if (wp < 1 || hp < 1 || wp > 4096 || hp > 4096) return -1;
+    if (w_px) *w_px = wp;
+    if (h_px) *h_px = hp;
+    if (w_mm) *w_mm = wm;
+    if (h_mm) *h_mm = hm;
+    return 0;
+}
+
+static int count_digits(const char *s) {
+    int n = 0;
+    for (; *s; s++) {
+        if (*s >= '0' && *s <= '9') n++;
+    }
+    return n;
+}
+
+static int number_is_bold(const Config *c, const char *text) {
+    long long val = 0;
+    int seen = 0;
+    const char *p = text;
+    if (!c->hybrid) return 0;
+    if (*p == '-') p++;
+    while (*p >= '0' && *p <= '9') {
+        if (val < 1000000000LL) val = val * 10 + (long long)(*p - '0');
+        seen = 1;
+        p++;
+    }
+    if (!seen) return 0;
+    return val >= (long long)c->expand;
+}
+
+static int fit_text_size(const char *text, int max_w, int max_h, int bold,
+                         int start) {
+    int sz = start;
+    if (sz > 200) sz = 200;
+    if (sz < 8) sz = 8;
+    while (sz > 8) {
+        int tw = canvas_text_width(text, sz, bold);
+        int th = canvas_text_height(sz);
+        if (tw <= max_w && th <= max_h) break;
+        sz--;
+    }
+    return sz;
+}
+
+static void draw_centered_text(Canvas *c, const char *text,
+                               int x, int y, int w, int h,
+                               int bold, int underline, int start_size) {
+    int sz, tw, th, tx, ty;
+    if (w < 1 || h < 1 || !text[0]) return;
+    sz = fit_text_size(text, w, h, bold, start_size);
+    tw = canvas_text_width(text, sz, bold);
+    th = canvas_text_height(sz);
+    tx = x + (w - tw) / 2;
+    ty = y + (h - th) / 2;
+    if (tx < 0) tx = 0;
+    if (ty < 0) ty = 0;
+    if (tx >= c->width_px) tx = c->width_px - 1;
+    if (ty >= c->height_px) ty = c->height_px - 1;
+    canvas_draw_text(c, tx, ty, text, sz, bold);
+    if (underline) {
+        int lw = tw;
+        int lh = th / 12;
+        int ly = ty + th + th / 10;
+        int lx = tx;
+        if (lh < 1) lh = 1;
+        if (lw < 1) lw = 1;
+        if (ly + lh > c->height_px) ly = c->height_px - lh;
+        if (ly < 0) ly = 0;
+        if (lx + lw > c->width_px) lw = c->width_px - lx;
+        if (lw > 0) canvas_fill_rect(c, lx, ly, lw, lh, 1);
+    }
+}
+
+// Builds the "cell number + optional QR" label.
+static int build_number_label(const Config *c, const char *text,
+                              const char *qr_text, Canvas *out,
+                              LabelInfo *info) {
+    int w = 0, h = 0;
+    const char *use_qr;
+    if (info) memset(info, 0, sizeof(*info));
+    if (paper_to_px(c, &w, &h, NULL, NULL) != 0) return -1;
+    if (canvas_init(out, w, h) != 0) return -1;
+    canvas_clear(out);
+
+    use_qr = (c->qr_with_number && qr_text && qr_text[0]) ? qr_text : NULL;
+    if (use_qr) {
+        QrMatrix qr;
+        int modules, margin_x, margin_y, avail_h, gap, digits, module_px;
+        int side, qr_x, qr_y, text_w;
+        if (qr_encode_text(use_qr, &qr) != 0) {
+            canvas_free(out);
+            return -1;
+        }
+        modules = qr.size + 8; // quiet zone 4 modules on every side
+        margin_x = w * 5 / 100;
+        margin_y = h * 5 / 100;
+        if (margin_x < 1) margin_x = 1;
+        if (margin_y < 1) margin_y = 1;
+        avail_h = h - 2 * margin_y;
+        if (avail_h < 1) avail_h = 1;
+        gap = (int)(1.0 / 25.4 * 203.0 + 0.5); // ~1 mm = 8 px
+        if (gap < 4) gap = 4;
+        digits = count_digits(text);
+
+        if (c->qr_module_px > 0) {
+            int avail_w, max_by_h, max_by_w;
+            module_px = (int)c->qr_module_px;
+            if (module_px > 8) module_px = 8;
+            max_by_h = avail_h / modules;
+            avail_w = w - 2 * margin_x - gap - 24; // leave room for text
+            max_by_w = avail_w > 0 ? avail_w / modules : 0;
+            if (module_px > max_by_h) module_px = max_by_h;
+            if (module_px > max_by_w) module_px = max_by_w;
+            if (module_px < 1) module_px = 1;
+        } else {
+            int qr_percent = digits <= 3 ? 40 : 48;
+            int target = (w - 2 * margin_x) * qr_percent / 100;
+            if (target > avail_h) target = avail_h;
+            module_px = target / modules;
+            if (module_px < 1) module_px = 1;
+        }
+        if (module_px < 2) {
+            log_line("WARNING: QR module_px < 2, may be unreadable");
+        }
+
+        side = modules * module_px;
+        qr_x = w - margin_x - side;
+        qr_y = (h - side) / 2;
+        if (qr_x < 0) qr_x = 0;
+        if (qr_y < 0) qr_y = 0;
+
+        canvas_draw_qr(out, &qr,
+                       qr_x + 4 * module_px, qr_y + 4 * module_px, module_px);
+        if (info) {
+            info->has_qr = 1;
+            info->qr_size = qr.size;
+            info->qr_module_px = module_px;
+            info->qr_side_px = side;
+        }
+
+        text_w = qr_x - gap;
+        if (text_w > 8) {
+            int area_x = 4;
+            int area_w = text_w - 8;
+            int area_y = margin_y;
+            int area_h = h - 2 * margin_y;
+            int bold = number_is_bold(c, text);
+            if (area_h < 1) {
+                area_y = 0;
+                area_h = h;
+            }
+            if (area_w < 1) {
+                area_x = 0;
+                area_w = text_w;
+            }
+            draw_centered_text(out, text, area_x, area_y, area_w, area_h,
+                               bold, c->end_line, area_h);
+        }
+    } else {
+        int margin_x = w * 5 / 100;
+        int margin_y = h * 5 / 100;
+        int area_w, area_h, bold;
+        if (margin_x < 4) margin_x = 4;
+        if (margin_y < 4) margin_y = 4;
+        area_w = w - 2 * margin_x;
+        area_h = h - 2 * margin_y;
+        if (area_w < 1) {
+            margin_x = 0;
+            area_w = w;
+        }
+        if (area_h < 1) {
+            margin_y = 0;
+            area_h = h;
+        }
+        bold = number_is_bold(c, text);
+        draw_centered_text(out, text, margin_x, margin_y, area_w, area_h,
+                           bold, c->end_line, area_h);
+    }
+    return 0;
+}
+
+// Builds the combined QR label for /print-barcode: large QR + caption below.
+static int build_barcode_label(const Config *c, const char *text,
+                               Canvas *out, LabelInfo *info) {
+    int w = 0, h = 0;
+    QrMatrix qr;
+    int modules, margin_x, margin_y, caption_h, qr_area_h, avail_w;
+    int mod_w, mod_h, module_px, side, qr_x, qr_y, cap_y, cap_h;
+    if (info) memset(info, 0, sizeof(*info));
+    if (paper_to_px(c, &w, &h, NULL, NULL) != 0) return -1;
+    if (qr_encode_text(text, &qr) != 0) return -1;
+    if (canvas_init(out, w, h) != 0) return -1;
+    canvas_clear(out);
+
+    modules = qr.size + 8;
+    margin_x = w * 5 / 100;
+    margin_y = h * 5 / 100;
+    if (margin_x < 1) margin_x = 1;
+    if (margin_y < 1) margin_y = 1;
+    caption_h = h * 20 / 100;
+    if (caption_h < 8) caption_h = 8;
+    if (2 * margin_y + caption_h >= h) {
+        margin_y = 1;
+        caption_h = h / 4;
+        if (caption_h < 8) caption_h = 8;
+    }
+    qr_area_h = h - 2 * margin_y - caption_h;
+    if (qr_area_h < 1) qr_area_h = 1;
+    avail_w = w - 2 * margin_x;
+    if (avail_w < 1) avail_w = 1;
+
+    mod_w = avail_w / modules;
+    mod_h = qr_area_h / modules;
+    module_px = mod_w < mod_h ? mod_w : mod_h;
+    if (module_px < 1) module_px = 1;
+    side = modules * module_px;
+    qr_x = (w - side) / 2;
+    qr_y = margin_y + (qr_area_h - side) / 2;
+    if (qr_x < 0) qr_x = 0;
+    if (qr_y < margin_y) qr_y = margin_y;
+    if (qr_y < 0) qr_y = 0;
+
+    canvas_draw_qr(out, &qr,
+                   qr_x + 4 * module_px, qr_y + 4 * module_px, module_px);
+    if (info) {
+        info->has_qr = 1;
+        info->qr_size = qr.size;
+        info->qr_module_px = module_px;
+        info->qr_side_px = side;
+    }
+
+    // Caption area below QR (if it fits).
+    cap_y = h - margin_y - caption_h;
+    if (cap_y < qr_y + side) cap_y = qr_y + side;
+    if (cap_y < 0) cap_y = 0;
+    cap_h = h - margin_y - cap_y;
+    if (cap_h >= 8) {
+        int sz = fit_text_size(text, avail_w, cap_h, 0, cap_h);
+        int tw = canvas_text_width(text, sz, 0);
+        int th = canvas_text_height(sz);
+        if (tw <= avail_w && th <= cap_h) {
+            int tx = (w - tw) / 2;
+            int ty = cap_y + (cap_h - th) / 2;
+            if (tx < 0) tx = 0;
+            if (ty < 0) ty = 0;
+            canvas_draw_text(out, tx, ty, text, sz, 0);
+        }
+    }
+    return 0;
+}
+
+static int make_tspl_options(const Config *c, TsplOptions *opt) {
+    int wm = 0, hm = 0;
+    if (!parse_paper(c->paper, &wm, &hm)) return -1;
+    tspl_options_default(opt);
+    opt->width_mm = wm;
+    opt->height_mm = hm;
+    if (c->label_gap_mm_x10 > 0) {
+        opt->gap_mm = (int)((c->label_gap_mm_x10 + 5) / 10);
+    } else {
+        opt->gap_mm = 2;
+    }
+    opt->direction = 1;
+    opt->copies = 1;
+    return 0;
+}
+
+// ============================================================
+// Preview (PBM) and printing
+// ============================================================
+
+static unsigned long long now_tick_ms(void) {
+#ifdef _WIN32
+    return (unsigned long long)GetTickCount();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (unsigned long long)ts.tv_sec * 1000ULL +
+               (unsigned long long)(ts.tv_nsec / 1000000L);
+    }
+    return (unsigned long long)time(NULL) * 1000ULL;
+#endif
+}
+
+static unsigned long long next_tick(void) {
+    static unsigned long long last = 0;
+    unsigned long long t = now_tick_ms();
+    if (t <= last) t = last + 1;
+    last = t;
+    return t;
+}
+
+static int save_preview_label(const Config *c, const char *text,
+                              const char *qr, int barcode_mode) {
+    Canvas cv;
+    char safe[300];
+    char name[512];
+    char path[PATH_CAP];
+    size_t k = 0;
+    int rc;
+
+    if (barcode_mode) {
+        rc = build_barcode_label(c, text, &cv, NULL);
+    } else {
+        rc = build_number_label(c, text, qr, &cv, NULL);
+    }
+    if (rc != 0) {
+        log_line("preview: label render failed");
+        return -1;
+    }
+    if (mkdir_p(c->preview_dir) != 0) {
+        canvas_free(&cv);
+        log_line("preview: failed to create previewDir");
+        return -1;
+    }
+
+    for (size_t i = 0; text[i] && k + 1 < sizeof(safe); i++) {
+        char ch = text[i];
+        if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+            (ch >= 'A' && ch <= 'Z') || ch == '-') {
+            safe[k++] = ch;
+        }
+    }
+    safe[k] = 0;
+
+    name[0] = 0;
+    str_append(name, sizeof(name), "label_");
+    str_append(name, sizeof(name), safe);
+    str_append_char(name, sizeof(name), '_');
+    append_uint(name, sizeof(name), next_tick());
+    str_append(name, sizeof(name), ".pbm");
+    join_path(path, sizeof(path), c->preview_dir, name);
+
+    rc = canvas_save_pbm(&cv, path);
+    canvas_free(&cv);
+    if (rc != 0) {
+        char msg[PATH_CAP + 64];
+        str_copy(msg, sizeof(msg), "preview: failed to save ");
+        str_append(msg, sizeof(msg), path);
+        log_line(msg);
+        return -1;
+    }
+    log_line("preview saved");
+    return 0;
+}
+
+static int print_label_canvas(const Config *c, Canvas *cv) {
+    TsplOptions opt;
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    int trc;
+
+    if (make_tspl_options(c, &opt) != 0) return -1;
+    if (tspl_build(cv, &opt, &buf, &len) != 0) {
+        log_line("print: tspl_build failed");
+        return -1;
+    }
+    trc = transport_send_raw(c->printer, buf, len);
+    free(buf);
+    if (trc != 0) {
+        char msg[512];
+        str_copy(msg, sizeof(msg), "print: transport failed: ");
+        str_append(msg, sizeof(msg), transport_last_error());
+        log_line(msg);
+        return -1;
+    }
+    return 0;
+}
+
+// ============================================================
+// Socket helpers
+// ============================================================
+
+static void set_recv_timeout(pn_socket_t s, int ms) {
+#ifdef _WIN32
+    DWORD tv = (DWORD)ms;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+#else
+    struct timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const void *)&tv, sizeof(tv));
+#endif
+}
+
+static void set_reuseaddr(pn_socket_t s) {
+#ifdef _WIN32
+    BOOL reuse = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+#else
+    int reuse = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const void *)&reuse, sizeof(reuse));
+#endif
+}
+
+static void pn_sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static int send_all(pn_socket_t s, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        int n = (int)send(s, buf + off, (int)(len - off), 0);
+        if (n < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+// ============================================================
+// HTTP
+// ============================================================
+
+enum {
+    M_GET = 0,
+    M_POST = 1,
+    M_OPTIONS = 2,
+    M_OTHER = 3
+};
+
+typedef struct {
+    int method;
+    char path[256];
+    char body[BODY_MAX + 1];
+    int body_len;
+} Request;
+
+static const char *status_text(int status) {
+    switch (status) {
+        case 200: return "OK";
+        case 204: return "No Content";
+        case 400: return "Bad Request";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 503: return "Service Unavailable";
+        default:  return "Internal Server Error";
+    }
+}
+
+static void send_response(pn_socket_t s, int status, const char *ctype,
+                          const char *body, size_t body_len) {
+    char head[1024];
+    head[0] = 0;
+    str_append(head, sizeof(head), "HTTP/1.1 ");
+    append_ll(head, sizeof(head), status);
+    str_append_char(head, sizeof(head), ' ');
+    str_append(head, sizeof(head), status_text(status));
+    str_append(head, sizeof(head),
+               "\r\nAccess-Control-Allow-Origin: *\r\n"
+               "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+               "Access-Control-Allow-Headers: Content-Type\r\n"
+               "Content-Type: ");
+    str_append(head, sizeof(head), ctype);
+    str_append(head, sizeof(head), "\r\nContent-Length: ");
+    append_uint(head, sizeof(head), (unsigned long long)body_len);
+    str_append(head, sizeof(head), "\r\nConnection: close\r\n\r\n");
+    (void)send_all(s, head, strlen(head));
+    if (body_len > 0 && body) (void)send_all(s, body, body_len);
+}
+
+static void send_json(pn_socket_t s, int status, const char *json) {
+    send_response(s, status, "application/json; charset=utf-8", json, strlen(json));
+}
+
+static void send_text(pn_socket_t s, int status, const char *text) {
+    send_response(s, status, "text/plain; charset=utf-8", text, strlen(text));
+}
+
+static int find_header_end(const char *buf, int total) {
+    for (int i = 0; i + 3 < total; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' &&
+            buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+            return i + 4;
+        }
+    }
+    return -1;
+}
+
+static int parse_content_length(const char *buf, int hdr_len,
+                                int *out_len, int *have) {
+    static const char name[] = "Content-Length";
+    const int nlen = 14;
+    int i = 0;
+    *out_len = 0;
+    *have = 0;
+    while (i < hdr_len) {
+        int line_start = i;
+        int line_end;
+        while (i < hdr_len && buf[i] != '\r' && buf[i] != '\n') i++;
+        line_end = i;
+        while (i < hdr_len && (buf[i] == '\r' || buf[i] == '\n')) i++;
+        if (line_end - line_start > nlen &&
+            buf[line_start + nlen] == ':' &&
+            ascii_ieq_n(buf + line_start, name, nlen)) {
+            int p = line_start + nlen + 1;
+            long v = 0;
+            int digits = 0;
+            while (p < line_end && (buf[p] == ' ' || buf[p] == '\t')) p++;
+            while (p < line_end && buf[p] >= '0' && buf[p] <= '9') {
+                int d = (int)(buf[p] - '0');
+                if (v > (BODY_MAX - d) / 10) return -1;
+                v = v * 10 + d;
+                digits = 1;
+                p++;
+            }
+            *have = 1;
+            *out_len = digits ? (int)v : 0;
+        }
+    }
+    return 0;
+}
+
+static int read_request(pn_socket_t s, Request *r) {
+    static char buf[REQ_MAX];
+    int total = 0;
+    int hdr_len = -1;
+    int have_len = 0;
+    int content_len = 0;
+    int line_end, sp1, p, start, plen, body_bytes;
+
+    set_recv_timeout(s, 5000);
+
+    while (total < REQ_MAX - 1) {
+        int n = (int)recv(s, buf + total, REQ_MAX - 1 - total, 0);
+        if (n < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            break;
+        }
+        if (n == 0) break;
+        total += n;
+        buf[total] = 0;
+
+        if (hdr_len < 0) {
+            int he = find_header_end(buf, total);
+            if (he > 0) {
+                if (he > HEADER_MAX) return -1;
+                hdr_len = he;
+                if (parse_content_length(buf, hdr_len,
+                                         &content_len, &have_len) != 0)
+                    return -1;
+            }
+        }
+        if (hdr_len >= 0) {
+            int avail = total - hdr_len;
+            if (!have_len || avail >= content_len) break;
+        }
+    }
+    if (total <= 0 || hdr_len < 0) return -1;
+    if (have_len && total - hdr_len < content_len) return -1;
+
+    line_end = 0;
+    while (line_end < total && buf[line_end] != '\r' &&
+           buf[line_end] != '\n') line_end++;
+    sp1 = -1;
+    for (int i = 0; i < line_end; i++) {
+        if (buf[i] == ' ') {
+            sp1 = i;
+            break;
+        }
+    }
+    if (sp1 <= 0) return -1;
+
+    r->method = M_OTHER;
+    if (sp1 == 3 && memcmp(buf, "GET", 3) == 0) r->method = M_GET;
+    else if (sp1 == 4 && memcmp(buf, "POST", 4) == 0) r->method = M_POST;
+    else if (sp1 == 7 && memcmp(buf, "OPTIONS", 7) == 0) r->method = M_OPTIONS;
+
+    p = sp1 + 1;
+    while (p < line_end && buf[p] == ' ') p++;
+    start = p;
+    while (p < line_end && buf[p] != ' ' && buf[p] != '?') p++;
+    plen = p - start;
+    if (plen <= 0 || plen >= (int)sizeof(r->path)) return -1;
+    memcpy(r->path, buf + start, (size_t)plen);
+    r->path[plen] = 0;
+
+    body_bytes = have_len ? content_len : (total - hdr_len);
+    if (body_bytes > BODY_MAX) return -1;
+    if (body_bytes < 0) body_bytes = 0;
+    if (hdr_len + body_bytes > total) body_bytes = total - hdr_len;
+    if (body_bytes > 0) {
+        memcpy(r->body, buf + hdr_len, (size_t)body_bytes);
+    }
+    r->body[body_bytes] = 0;
+    r->body_len = body_bytes;
+    return 0;
+}
+
+static PrinterDevice g_printers[16];
+static char g_json[JSON_CAP];
+
+static void send_config_api(pn_socket_t s, int status) {
+    Jb jb;
+    jb_init(&jb, g_json, sizeof(g_json));
+    cfg_to_json_jb(&jb, &g_cfg, 1);
+    send_json(s, status, g_json);
+}
+
+static void handle_request(pn_socket_t s, Request *r) {
+    if (r->method == M_OPTIONS) {
+        send_response(s, 204, "text/plain", "", 0);
+        return;
+    }
+
+    if (r->method == M_GET) {
+        if (strcmp(r->path, "/") == 0) {
+            send_json(s, 200, "{\"status\": true}");
+            return;
+        }
+        if (strcmp(r->path, "/config") == 0) {
+            send_config_api(s, 200);
+            return;
+        }
+        if (strcmp(r->path, "/papers") == 0) {
+            Jb jb;
+            jb_init(&jb, g_json, sizeof(g_json));
+            jb_puts(&jb, "{\"papers\":[");
+            for (int i = 0; i < g_cfg.papers_count; i++) {
+                if (i) jb_putc(&jb, ',');
+                jb_put_json_str(&jb, g_cfg.papers[i]);
+            }
+            jb_puts(&jb, "]}");
+            send_json(s, 200, g_json);
+            return;
+        }
+        if (strcmp(r->path, "/listPrinters") == 0) {
+            Jb jb;
+            int count = transport_list_printers(g_printers, 16);
+            if (count < 0) count = 0;
+            if (count > 16) count = 16;
+            jb_init(&jb, g_json, sizeof(g_json));
+            jb_puts(&jb, "{\"listPrinters\":[");
+            for (int i = 0; i < count; i++) {
+                if (i) jb_putc(&jb, ',');
+                jb_put_json_str(&jb, g_printers[i].name);
+            }
+            jb_puts(&jb, "]}");
+            send_json(s, 200, g_json);
+            return;
+        }
+        if (strcmp(r->path, "/status-printer") == 0) {
+            int online = 0;
+            if (g_cfg.printer[0]) {
+                int count = transport_list_printers(g_printers, 16);
+                if (count > 16) count = 16;
+                for (int i = 0; i < count; i++) {
+                    if (strcmp(g_printers[i].name, g_cfg.printer) == 0 ||
+                        strcmp(g_printers[i].id, g_cfg.printer) == 0) {
+                        online = 1;
+                        break;
+                    }
+                }
+            }
+            send_json(s, 200, online ? "{\"printerOnline\": true}"
+                                     : "{\"printerOnline\": false}");
+            return;
+        }
+        if (strcmp(r->path, "/service") == 0) {
+            send_json(s, 200, "{\"installed\": false}");
+            return;
+        }
+        send_json(s, 404, "{\"error\": \"not found\"}");
+        return;
+    }
+
+    if (r->method == M_POST) {
+        if (strcmp(r->path, "/config") == 0) {
+            const char *b = r->body;
+            while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') b++;
+            if (*b != '{') {
+                send_json(s, 400, "{\"error\": \"ожидается JSON-объект\"}");
+                return;
+            }
+            apply_config_json(b, &g_cfg);
+            if (cfg_save() != 0) {
+                send_json(s, 500,
+                          "{\"error\": \"ошибка сохранения конфигурации\"}");
+                return;
+            }
+            send_config_api(s, 200);
+            return;
+        }
+        if (strcmp(r->path, "/print-number") == 0 || strcmp(r->path, "/print") == 0) {
+            char text[256];
+            char clean[256];
+            char qr_text[256];
+            int j, has_digit, ok_chars, digits_ok;
+
+            if (!json_str(r->body, "text", text, sizeof(text))) {
+                send_text(s, 400, "no text");
+                return;
+            }
+            has_digit = 0;
+            ok_chars = text[0] != 0;
+            for (int i = 0; text[i] && ok_chars; i++) {
+                char c = text[i];
+                if (c >= '0' && c <= '9') has_digit = 1;
+                else if (c != '-' && c != ' ') ok_chars = 0;
+            }
+            if (!ok_chars || !has_digit) {
+                send_text(s, 400, "not a cell number");
+                return;
+            }
+            j = 0;
+            for (int i = 0; text[i] && j < 255; i++) {
+                if ((text[i] >= '0' && text[i] <= '9') || text[i] == '-')
+                    clean[j++] = text[i];
+            }
+            clean[j] = 0;
+            if (!clean[0]) {
+                send_text(s, 400, "empty");
+                return;
+            }
+            {
+                const char *t = clean;
+                int n, m;
+                if (*t == '-') t++;
+                n = 0;
+                while (t[n] >= '0' && t[n] <= '9') n++;
+                digits_ok = (n >= 1 && n <= 4);
+                if (digits_ok) {
+                    const char *dash = t + n;
+                    if (*dash == '-') {
+                        const char *u = dash + 1;
+                        m = 0;
+                        while (u[m] >= '0' && u[m] <= '9') m++;
+                        digits_ok = (m >= 1 && m <= 4 && u[m] == 0);
+                    } else {
+                        digits_ok = (*dash == 0);
+                    }
+                }
+                if (!digits_ok) {
+                    send_text(s, 400, "cell digits 1..4");
+                    return;
+                }
+            }
+
+            qr_text[0] = 0;
+            if (json_str(r->body, "qr", qr_text, sizeof(qr_text)) &&
+                qr_text[0]) {
+                int qr_ok = 1;
+                for (int i = 0; qr_text[i]; i++) {
+                    unsigned char c = (unsigned char)qr_text[i];
+                    if (c < 32 || c >= 127) {
+                        qr_ok = 0;
+                        break;
+                    }
+                }
+                if (!qr_ok) {
+                    send_text(s, 400, "non-ascii qr");
+                    return;
+                }
+            }
+
+            if (!g_cfg.running) {
+                send_text(s, 503, "stopped");
+                return;
+            }
+
+            if (g_cfg.preview_dir[0]) {
+                if (save_preview_label(&g_cfg, clean, qr_text, 0) == 0)
+                    send_text(s, 200, "OK");
+                else
+                    send_text(s, 500, "preview failed");
+                return;
+            }
+
+            {
+                Canvas cv;
+                if (build_number_label(&g_cfg, clean, qr_text, &cv, NULL) != 0) {
+                    send_text(s, 500, "print failed");
+                    return;
+                }
+                if (print_label_canvas(&g_cfg, &cv) == 0)
+                    send_text(s, 200, "OK");
+                else
+                    send_text(s, 500, "print failed");
+                canvas_free(&cv);
+            }
+            return;
+        }
+        if (strcmp(r->path, "/print-barcode") == 0) {
+            char text[256];
+            if (!json_str(r->body, "text", text, sizeof(text)) || !text[0]) {
+                send_text(s, 400, "no text");
+                return;
+            }
+            {
+                int ascii_ok = 1;
+                for (int i = 0; text[i]; i++) {
+                    unsigned char c = (unsigned char)text[i];
+                    if (c < 32 || c >= 127) {
+                        ascii_ok = 0;
+                        break;
+                    }
+                }
+                if (!ascii_ok) {
+                    send_text(s, 400, "non-ascii");
+                    return;
+                }
+            }
+            if (!g_cfg.running) {
+                send_text(s, 503, "stopped");
+                return;
+            }
+            if (g_cfg.preview_dir[0]) {
+                if (save_preview_label(&g_cfg, text, NULL, 1) == 0)
+                    send_text(s, 200, "OK");
+                else
+                    send_text(s, 500, "preview failed");
+                return;
+            }
+            {
+                Canvas cv;
+                if (build_barcode_label(&g_cfg, text, &cv, NULL) != 0) {
+                    send_text(s, 500, "print failed");
+                    return;
+                }
+                if (print_label_canvas(&g_cfg, &cv) == 0)
+                    send_text(s, 200, "OK");
+                else
+                    send_text(s, 500, "print failed");
+                canvas_free(&cv);
+            }
+            return;
+        }
+        if (strcmp(r->path, "/service/install") == 0) {
+            send_json(s, 200, "{\"ok\": true}");
+            return;
+        }
+        if (strcmp(r->path, "/service/uninstall") == 0) {
+            send_json(s, 200, "{\"ok\": true}");
+            return;
+        }
+        send_json(s, 404, "{\"error\": \"not found\"}");
+        return;
+    }
+
+    send_json(s, 405, "{\"error\": \"method not allowed\"}");
+}
+
+// ============================================================
+// Server
+// ============================================================
+
+static void run_server(void) {
+    pn_socket_t listener;
+    struct sockaddr_in addr;
+
+    cfg_load();
+    log_line("=== Service started ===");
+    transport_init();
+
+#ifdef _WIN32
+    {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            log_line("ERROR: WSAStartup failed");
+            return;
+        }
+    }
+#else
+    signal(SIGPIPE, SIG_IGN);
+#endif
+
+    listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == PN_INVALID_SOCKET) {
+        log_line("ERROR: socket() failed");
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(DEFAULT_PORT);
+    set_reuseaddr(listener);
+
+    if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        char msg[160];
+        str_copy(msg, sizeof(msg), "ERROR: bind() failed on 127.0.0.1:");
+        append_uint(msg, sizeof(msg), (unsigned long long)DEFAULT_PORT);
+        log_line(msg);
+        pn_closesocket(listener);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return;
+    }
+    if (listen(listener, 8) != 0) {
+        log_line("ERROR: listen() failed");
+        pn_closesocket(listener);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return;
+    }
+
+    {
+        char msg[160];
+        str_copy(msg, sizeof(msg), "Server listening on http://127.0.0.1:");
+        append_uint(msg, sizeof(msg), (unsigned long long)DEFAULT_PORT);
+        log_line(msg);
+    }
+
+    for (;;) {
+        pn_socket_t client = accept(listener, NULL, NULL);
+        if (client == PN_INVALID_SOCKET) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            pn_sleep_ms(10);
+            continue;
+        }
+        {
+            static Request req;
+            if (read_request(client, &req) == 0) {
+                handle_request(client, &req);
+            }
+        }
+        pn_closesocket(client);
+    }
+}
+
+// ============================================================
+// CLI
+// ============================================================
+
+static void print_usage(void) {
+    fprintf(stderr,
+            "Usage:\n"
+            "  pn [--service]                      run HTTP server (127.0.0.1:5000)\n"
+            "  pn --tspl-dump <text> <qr|-> <file.tspl>\n"
+            "  pn --pbm <text> <qr|-> <file.pbm>\n"
+            "  pn --list-printers\n");
+}
+
+static int cli_tspl_dump(const char *text, const char *qr_arg,
+                         const char *out_path) {
+    const char *qr = (strcmp(qr_arg, "-") == 0) ? NULL : qr_arg;
+    Canvas cv;
+    LabelInfo info;
+    TsplOptions opt;
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    int ok;
+
+    cfg_load();
+    if (qr && qr[0]) g_cfg.qr_with_number = 1;
+    if (build_number_label(&g_cfg, text, qr, &cv, &info) != 0) {
+        fprintf(stderr, "layout failed\n");
+        return 1;
+    }
+    if (make_tspl_options(&g_cfg, &opt) != 0) {
+        canvas_free(&cv);
+        fprintf(stderr, "invalid paper\n");
+        return 1;
+    }
+    if (tspl_build(&cv, &opt, &buf, &len) != 0) {
+        canvas_free(&cv);
+        fprintf(stderr, "tspl_build failed\n");
+        return 1;
+    }
+    ok = (write_bytes_file(out_path, buf, len) == 0);
+    printf("canvas: %dx%d px\n", cv.width_px, cv.height_px);
+    if (info.has_qr) {
+        printf("qr: %dx%d modules, module_px=%d, side=%d px\n",
+               info.qr_size, info.qr_size, info.qr_module_px,
+               info.qr_side_px);
+    } else {
+        printf("qr: none\n");
+    }
+    printf("tspl: %lu bytes -> %s\n", (unsigned long)len, out_path);
+    free(buf);
+    canvas_free(&cv);
+    return ok ? 0 : 1;
+}
+
+static int cli_pbm(const char *text, const char *qr_arg, const char *out_path) {
+    const char *qr = (strcmp(qr_arg, "-") == 0) ? NULL : qr_arg;
+    Canvas cv;
+    LabelInfo info;
+    int rc;
+
+    cfg_load();
+    if (qr && qr[0]) g_cfg.qr_with_number = 1;
+    if (build_number_label(&g_cfg, text, qr, &cv, &info) != 0) {
+        fprintf(stderr, "layout failed\n");
+        return 1;
+    }
+    printf("canvas: %dx%d px\n", cv.width_px, cv.height_px);
+    if (info.has_qr) {
+        printf("qr: %dx%d modules, module_px=%d, side=%d px\n",
+               info.qr_size, info.qr_size, info.qr_module_px,
+               info.qr_side_px);
+    } else {
+        printf("qr: none\n");
+    }
+    rc = canvas_save_pbm(&cv, out_path);
+    canvas_free(&cv);
+    if (rc != 0) {
+        fprintf(stderr, "failed to save %s\n", out_path);
+        return 1;
+    }
+    return 0;
+}
+
+static int cli_list_printers(void) {
+    PrinterDevice list[64];
+    int count;
+    transport_init();
+    count = transport_list_printers(list, 64);
+    if (count < 0) {
+        fprintf(stderr, "list failed: %s\n", transport_last_error());
+        transport_shutdown();
+        return 1;
+    }
+    if (count > 64) count = 64;
+    for (int i = 0; i < count; i++) {
+        printf("%s\n", list[i].name);
+    }
+    transport_shutdown();
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc <= 1) {
+        run_server();
+        return 0;
+    }
+    if (strcmp(argv[1], "--service") == 0) {
+        run_server();
+        return 0;
+    }
+    if (strcmp(argv[1], "--tspl-dump") == 0) {
+        if (argc < 5) {
+            print_usage();
+            return 1;
+        }
+        return cli_tspl_dump(argv[2], argv[3], argv[4]);
+    }
+    if (strcmp(argv[1], "--pbm") == 0) {
+        if (argc < 5) {
+            print_usage();
+            return 1;
+        }
+        return cli_pbm(argv[2], argv[3], argv[4]);
+    }
+    if (strcmp(argv[1], "--list-printers") == 0) {
+        return cli_list_printers();
+    }
+    if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+        print_usage();
+        return 0;
+    }
+    print_usage();
+    return 1;
+}

@@ -1,0 +1,157 @@
+#!/bin/sh
+# smoke_tspl.sh — Linux/macOS smoke-тест кроссплатформенной TSPL-службы.
+#
+# Собирает бинарник с транспортной заглушкой, проверяет CLI (--tspl-dump,
+# --pbm, --list-printers) и HTTP API на 127.0.0.1:5000 (с previewDir).
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT_DIR"
+
+CC="${CC:-gcc}"
+BIN="${PN_SMOKE_BIN:-/tmp/pn-tspl}"
+
+WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pn-smoke.XXXXXX")
+CFG_DIR="$WORK_DIR/cfg"
+PREVIEW_DIR="$WORK_DIR/preview"
+mkdir -p "$CFG_DIR" "$PREVIEW_DIR"
+SERVER_PID=""
+
+cleanup() {
+    if [ -n "$SERVER_PID" ]; then
+        kill "$SERVER_PID" 2>/dev/null || true
+        wait "$SERVER_PID" 2>/dev/null || true
+        SERVER_PID=""
+    fi
+    rm -rf "$WORK_DIR"
+}
+
+trap cleanup 0
+trap 'exit 1' 1 2 15
+
+fail() {
+    echo "FAIL: $*" >&2
+    if [ -f "$WORK_DIR/server.log" ]; then
+        echo "--- server.log ---" >&2
+        cat "$WORK_DIR/server.log" >&2
+    fi
+    exit 1
+}
+
+echo "== 1. Сборка с транспортной заглушкой =="
+"$CC" -O2 -Wall -Wextra -Werror -Isrc \
+    src/main.c src/qr.c src/canvas.c src/tspl.c tests/test_transport_stub.c \
+    -o "$BIN"
+
+# CLI не должен читать/писать конфиг в домашний каталог.
+export PRINTNUM_CONFIG_DIR="$CFG_DIR"
+
+echo "== 2. CLI: --tspl-dump =="
+TSPL_OUT="$WORK_DIR/out.tspl"
+"$BIN" --tspl-dump 164-10 ii50310198162 "$TSPL_OUT" || fail "tspl-dump завершился с ошибкой"
+[ -s "$TSPL_OUT" ] || fail "out.tspl пуст или не создан"
+grep -aq 'SIZE ' "$TSPL_OUT" || fail "в out.tspl нет SIZE"
+grep -aq 'BITMAP ' "$TSPL_OUT" || fail "в out.tspl нет BITMAP"
+grep -aq 'PRINT ' "$TSPL_OUT" || fail "в out.tspl нет PRINT"
+
+echo "== 3. CLI: --pbm =="
+PBM_OUT="$WORK_DIR/out.pbm"
+"$BIN" --pbm 164-10 ii50310198162 "$PBM_OUT" || fail "pbm завершился с ошибкой"
+[ -s "$PBM_OUT" ] || fail "out.pbm пуст или не создан"
+[ "$(head -n 1 "$PBM_OUT")" = "P4" ] || fail "out.pbm не формата P4"
+
+echo "== 4. CLI: --list-printers =="
+"$BIN" --list-printers > "$WORK_DIR/printers.txt" || fail "list-printers завершился с ошибкой"
+grep -q 'Stub Printer' "$WORK_DIR/printers.txt" || fail "в списке нет Stub Printer"
+
+if ! command -v curl >/dev/null 2>&1; then
+    echo "WARN: curl не найден — HTTP-часть smoke пропущена" >&2
+    echo "smoke_tspl: CLI OK (HTTP skipped)"
+    exit 0
+fi
+
+echo "== 5. Сервер и HTTP API =="
+LOG="$WORK_DIR/server.log"
+PRINTNUM_CONFIG_DIR="$CFG_DIR" "$BIN" --service > "$LOG" 2>&1 &
+SERVER_PID=$!
+
+BASE="http://127.0.0.1:5000"
+READY=0
+i=0
+while [ "$i" -lt 50 ]; do
+    if curl -s --max-time 1 -o /dev/null "$BASE/" 2>/dev/null; then
+        READY=1
+        break
+    fi
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        fail "сервер завершился до готовности"
+    fi
+    i=$((i + 1))
+    sleep 0.2
+done
+[ "$READY" -eq 1 ] || fail "сервер не поднялся на 127.0.0.1:5000"
+
+# GET /config: features tspl-raw, qrModulePx=3
+CODE=$(curl -s --max-time 5 -o "$WORK_DIR/config.json" -w '%{http_code}' "$BASE/config")
+[ "$CODE" = "200" ] || fail "GET /config: HTTP $CODE"
+grep -q '"tspl-raw"' "$WORK_DIR/config.json" || fail "в features нет tspl-raw"
+grep -q '"qrModulePx":3' "$WORK_DIR/config.json" || fail "qrModulePx по умолчанию не 3"
+
+# POST /config: previewDir=<tmp>
+POST_CFG=$(printf '{"previewDir":"%s"}' "$PREVIEW_DIR")
+CODE=$(curl -s --max-time 5 -o "$WORK_DIR/post-config.json" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/json' \
+    --data "$POST_CFG" "$BASE/config")
+[ "$CODE" = "200" ] || fail "POST /config: HTTP $CODE"
+grep -qF "$PREVIEW_DIR" "$WORK_DIR/post-config.json" || fail "previewDir не сохранился в ответе /config"
+
+# POST /print-number: 200 OK + .pbm в previewDir
+CODE=$(curl -s --max-time 10 -o "$WORK_DIR/print-number.txt" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/json' \
+    --data '{"text":"164-10","qr":"ii50310198162"}' "$BASE/print-number")
+[ "$CODE" = "200" ] || fail "POST /print-number: HTTP $CODE"
+[ "$(tr -d '\r\n' < "$WORK_DIR/print-number.txt")" = "OK" ] || fail "POST /print-number: тело не OK"
+
+PBM_COUNT=0
+for f in "$PREVIEW_DIR"/*.pbm; do
+    [ -f "$f" ] || continue
+    PBM_COUNT=$((PBM_COUNT + 1))
+    [ "$(head -n 1 "$f")" = "P4" ] || fail "preview $f не P4"
+done
+[ "$PBM_COUNT" -ge 1 ] || fail "в previewDir нет .pbm после /print-number"
+
+# POST /print-barcode: 200 OK
+CODE=$(curl -s --max-time 10 -o "$WORK_DIR/print-barcode.txt" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/json' \
+    --data '{"text":"ii50310198162"}' "$BASE/print-barcode")
+[ "$CODE" = "200" ] || fail "POST /print-barcode: HTTP $CODE"
+[ "$(tr -d '\r\n' < "$WORK_DIR/print-barcode.txt")" = "OK" ] || fail "POST /print-barcode: тело не OK"
+
+PBM_COUNT=0
+for f in "$PREVIEW_DIR"/*.pbm; do
+    [ -f "$f" ] || continue
+    PBM_COUNT=$((PBM_COUNT + 1))
+    [ "$(head -n 1 "$f")" = "P4" ] || fail "preview $f не P4"
+done
+[ "$PBM_COUNT" -ge 2 ] || fail "в previewDir меньше 2 .pbm после /print-barcode"
+
+# POST /print-number text=12345: 400
+CODE=$(curl -s --max-time 5 -o "$WORK_DIR/bad.txt" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/json' \
+    --data '{"text":"12345"}' "$BASE/print-number")
+[ "$CODE" = "400" ] || fail "POST /print-number 12345: ожидался 400, получен $CODE"
+
+# OPTIONS: 204
+CODE=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X OPTIONS "$BASE/print-number")
+[ "$CODE" = "204" ] || fail "OPTIONS: ожидался 204, получен $CODE"
+
+# Остановить сервер и убедиться, что процесс завершён.
+STOP_PID="$SERVER_PID"
+kill "$STOP_PID" 2>/dev/null || true
+wait "$STOP_PID" 2>/dev/null || true
+if kill -0 "$STOP_PID" 2>/dev/null; then
+    fail "сервер не остановился (pid $STOP_PID)"
+fi
+SERVER_PID=""
+
+echo "smoke_tspl: OK"

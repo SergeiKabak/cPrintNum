@@ -4,6 +4,7 @@
 **что лежит в бэклоге и почему пока не сделано**.
 
 - Текущая версия: **v2.4.2** (тег `v2.4.2`, релиз опубликован)
+- В работе: **v2.5.0** — кроссплатформенная TSPL-служба (ветка `feat/tspl-crossplatform`)
 - Репозиторий и CI/CD: <https://github.com/SergeiKabak/cPrintNum>
 - Страницы для операторов: <https://sergeikabak.github.io/cPrintNum/>
 - Техническая база знаний: [`README.md`](../README.md) (единый KB, ~1500 строк)
@@ -130,7 +131,23 @@ capture-фазе, держит баннер, перепроверяет DOM на
 - [x] релиз-ноуты: блокировка выдачи должнику, имя клиента в плашке,
       сверка ШК со списком «на выдаче».
 
-### 2.3. Что дальше (2.3.0, кандидаты)
+### 2.3. Версия 2.5.0 — план/в работе (`feat/tspl-crossplatform`)
+
+- [x] кроссплатформенный TSPL-движок в `cPrintNum/src/` (`main.c`, `qr.c`,
+      `canvas.c`, `tspl.c`, `transport_win.c`, `transport_mac.c`, заголовки);
+- [x] сборки `build_win.sh` (MinGW-w64 → `dist/printnum-win7.exe`) и
+      `build_mac.sh` (Clang + IOKit/CoreFoundation/cups → `dist/printnum-mac`);
+- [x] сохранён контракт HTTP API и `features`
+      `["shelf-dash","qr-number","qr-module-px","tspl-raw"]`;
+- [x] CLI `--tspl-dump`, `--pbm`, `--list-printers`;
+- [x] тесты `tests/test_core.c`, `tests/test_transport_stub.c`,
+      `tests/smoke_tspl.sh`; CI-job'ы `tspl-linux` и `tspl-macos`;
+- [x] документация: раздел §3.16 в `README.md`;
+- [ ] физическая проверка печати на IP-802BT (полярность/геометрия TSPL);
+- [ ] реальная автозагрузка/служба вместо заглушек `/service/*`;
+- [ ] поднять версию в `extension/package.json` только к релизу 2.5.0.
+
+### 2.4. Что дальше (2.3.0, кандидаты)
 
 - [ ] блокировка «Провести оплату» по факту долга из Ozon (`allPrepaid:false`
       + сумма), а не только по локальной базе;
@@ -167,7 +184,7 @@ capture-фазе, держит баннер, перепроверяет DOM на
 |---|---|
 | Связь с прежним репозиторием (`kirill18734/PrintNum`) | **решено не поддерживать**: проект живёт в `SergeiKabak/cPrintNum` отдельно, старые ветки и remote `upstream` удалены |
 | Переезд на домен/сайт с инструкцией | GitHub Pages пока хватает |
-| Порт службы под macOS/Linux | **решено не делать**: печать опирается на GDI и спулер Windows; цель проекта — только Windows 7 x64 |
+| Порт службы под macOS/Linux | **в работе в 2.5.0** (`feat/tspl-crossplatform`): TSPL-движок в `src/`, транспорт Windows/macOS, Linux — сборка/тесты с заглушкой; физическая проверка на IP-802BT не проводилась |
 | Firefox-порт | нужен прокси вместо `world: "MAIN"`, аудитория ПВЗ — 0 |
 | Мультипринтер (разные принтеры на ячейки/QR) | запросов не было; усложняет C-службу |
 | Автообновление расширения | вне магазинов Chrome не обновляет unpacked; реально только через магазин |
@@ -218,6 +235,7 @@ Ozon** (иначе работает старый `pageHook`).
 
 | Версия | Что вошло |
 |---|---|
+| **2.5.0** (в работе) | Ветка `feat/tspl-crossplatform`: кроссплатформенный TSPL-движок в `cPrintNum/src/` (`main.c`, `qr.c`, `canvas.c`, `tspl.c`, `transport_win.c`, `transport_mac.c`); TSPL-команды `SIZE`/`GAP`/`DIRECTION`/`CLS`/`BITMAP`/`PRINT` (0 = чёрный), PBM-предпросмотр, CLI `--tspl-dump`/`--pbm`/`--list-printers`; API и `features` с `tspl-raw` сохранены; `build_win.sh`/`build_mac.sh`; тесты `tests/` и CI-job'ы `tspl-linux`/`tspl-macos`; служба/автозагрузка — заглушки, физическая проверка на IP-802BT ещё не проводилась; версия в `package.json` пока 2.4.2 |
 | **2.4.2** | Дефолт URL приёмки уточнён на точный путь Ozon `/p-api/inbound/Receive/ReceiveByScanV2` (в `receiveUrl` и README/popup placeholder); матчинг по-прежнему `url.includes(receiveUrl)` |
 | **2.4.1** | API приёмки Ozon: поддержан `POST /p-api/inbound/Receive/ReceiveByScanV2`; в popup добавлены настройки «Приёмка по скану: URL и поля ответа» — `receiveUrl`, `receiveAddressPath`, `receiveQrPath` (JSON-path с `[*]`/`[0]`/`[]`); QR приёмки берётся из `article.articles[].article.label` ответа, fallback — `Entity/Find`; встроенный структурный разбор оставлен для пустых путей; настройки прокидываются в `pageHook` через `SETTINGS`; тесты на реальном JSON из Ozon |
 | **2.4.0** | QR-энкодер переведён на Nayuki qrcodegen (без malloc/CRT), добавлен быстрый bitset-скоринг масок для v1–v3 (u32) и v4–v10 (u64), GF(256) exp/log для Рида–Соломона, выбор версии по фактическому режиму, `-O2`; новый параметр `qrModulePx` (default 3 px = 0.375 мм, −44% чёрных точек QR, 0=авто, 4=прежний вид); исправления аудита (checked-арифметика/UB, handle leak, fail-open запись, safe LE BMP, checked ByteBuf, строгий JSON/строки/лог); синхронизировано превью расширения (режим/версия, ASCII 32..126); добавлена Windows-джоба CI `windows-smoke` (CLI-демо, API, previewDir, config) |

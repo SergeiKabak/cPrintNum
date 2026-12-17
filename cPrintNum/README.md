@@ -701,6 +701,80 @@ bind/listen/WSAStartup пишутся в лог и завершают проце
 | Нет очистки очереди спулера | `SetPrinter(PURGE)` не вызывается (нужны права ADMINISTER) |
 | Нет аутентификации | доверять только loopback-периметру |
 
+### 3.16. Кроссплатформенная TSPL-служба (`src/`, `build_win.sh`, `build_mac.sh`)
+
+В ветке `feat/tspl-crossplatform` появился отдельный кроссплатформенный движок
+печати на TSPL. Старая служба `printnum-win7.c` и старый `build.sh` оставлены
+без изменений для обратной совместимости Windows 7.
+
+**Состав (`cPrintNum/src/`):**
+
+| Файл | Назначение |
+|---|---|
+| `main.c` | HTTP-сервер `127.0.0.1:5000`, конфиг, раскладка этикетки, CLI, preview в PBM |
+| `qr.c` / `qr.h` | QR-энкодер (Project Nayuki, MIT): ECC Medium, версии 1–10 (21×21…57×57), режимы Numeric/Alphanumeric/Byte |
+| `canvas.c` / `canvas.h` | 1-bit монохромный холст (bit 1 = чёрный), встроенный растровый шрифт 5×7 (латиница/цифры/базовая кириллица), отрисовка QR, сохранение PBM (P4) |
+| `tspl.c` / `tspl.h` | Сборка TSPL/TSPL2-пакета: заголовок, BITMAP-данные, хвост PRINT |
+| `transport.h` | Платформенная граница: `init/shutdown`, `list_printers`, `send_raw`, `last_error` |
+| `transport_win.c` | Windows: USB-принтеры через SetupAPI (`GUID_DEVINTERFACE_USBPRINT`) + спулер RAW (`OpenPrinterA`/`StartDocPrinterA`/`WritePrinter`) |
+| `transport_mac.c` | macOS: IOKit USB + CUPS RAW |
+| `../build_win.sh` | Сборка MinGW-w64 (`CC=x86_64-w64-mingw32-gcc`), результат `dist/printnum-win7.exe` |
+| `../build_mac.sh` | Сборка Clang (`clang`, IOKit/CoreFoundation/cups), результат `dist/printnum-mac` |
+| `../tests/` | `test_core.c` (юнит-тест ядра без транспорта), `test_transport_stub.c` (заглушка транспорта), `smoke_tspl.sh` (CLI + HTTP smoke на Linux/macOS) |
+
+**Архитектура.** `canvas` рисует этикетку в 1-bit буфере (1 = чёрный,
+строки сверху вниз, bit7 = левый пиксель). `tspl_build` формирует готовый
+поток для TSPL-принтера на 203 dpi: `SIZE <w> mm, <h> mm`, `GAP <gap> mm,
+<offset> mm`, `DIRECTION <0|1>`, при необходимости `DENSITY`/`SPEED`, `CLS`,
+`BITMAP 0,0,<stride>,<height>,1,<бинарные данные>` и хвост
+`\r\nPRINT <copies>,1\r\n`. Полярность TSPL обратная холсту: в `BITMAP`
+**0 = чёрный (прожиг)**, поэтому каждый байт данных холста инвертируется
+(`~byte`). Транспорт выбирается на этапе сборки (`transport_win.c` или
+`transport_mac.c`); для тестов на Linux/macOS используется `test_transport_stub.c`.
+
+**API и конфиг.** Контракт HTTP API сохранён: `GET /`, `/config`, `/papers`,
+`/listPrinters`, `/status-printer`, `/service`; `POST /config`,
+`/print-number`, `/print-barcode`, `/service/install|uninstall`; `OPTIONS` →
+`204`. В `GET /config` и ответах `POST /config` есть
+`features: ["shelf-dash","qr-number","qr-module-px","tspl-raw"]`.
+`previewDir` сохраняет предпросмотр в PBM (`label_<текст>_<тики>.pbm`).
+Каталог конфига: Windows `%APPDATA%\PrintNum`, macOS
+`~/Library/Application Support/PrintNum`, Linux `~/.config/PrintNum`;
+переопределяется переменной `PRINTNUM_CONFIG_DIR`.
+
+**CLI:**
+
+| Команда | Поведение |
+|---|---|
+| `pn [--service]` | HTTP-сервер на `127.0.0.1:5000` |
+| `pn --tspl-dump <text> <qr|-> <out.tspl>` | сохранить готовый TSPL-поток в файл (без принтера) |
+| `pn --pbm <text> <qr|-> <out.pbm>` | сохранить этикетку в PBM (P4) |
+| `pn --list-printers` | список принтеров через выбранный транспорт |
+
+**Сборка и проверки.**
+
+```bash
+# Windows (кросс-компиляция MinGW-w64)
+CC=x86_64-w64-mingw32-gcc ./build_win.sh      # -> dist/printnum-win7.exe
+# macOS
+./build_mac.sh                                # -> dist/printnum-mac
+# Юнит-тест ядра без транспорта (Linux/macOS)
+gcc -O2 -Wall -Wextra -Werror -Isrc src/qr.c src/canvas.c src/tspl.c tests/test_core.c -o /tmp/test_core && /tmp/test_core
+# Smoke CLI + HTTP с транспортной заглушкой (Linux/macOS, нужен curl)
+sh tests/smoke_tspl.sh
+```
+
+**Ограничения:**
+
+- `POST /service/install|uninstall` и `GET /service` — **заглушки**: реальная
+  автозагрузка/установка службы (Windows SCM, macOS launchd) не реализована;
+  ответы `{"ok":true}` / `{"installed":false}`.
+- **Физическая проверка на принтере IP-802BT ещё не проводилась**: проверены
+  только структура TSPL-потока, PBM-предпросмотр, сборка под Windows/macOS и
+  HTTP/CLI smoke с заглушкой транспорта; полярность, геометрия и реальная
+  печать требуют прогона на железе.
+- На Linux нет штатного транспорта печати (только заглушка для тестов).
+
 ---
 
 ## 4. Клиент (расширение)
