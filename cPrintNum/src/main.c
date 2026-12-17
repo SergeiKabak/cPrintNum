@@ -1298,13 +1298,13 @@ static int build_barcode_label(const Config *c, const char *text,
             int tw = canvas_text_width(prefix, prefix_size, 0);
             int tx = cx - tw / 2;
             if (tx < 0) tx = 0;
-            draw_text_cfg(out, c, tx, y0, prefix, prefix_size, 0);
+            canvas_draw_text(out, tx, y0, prefix, prefix_size, 0);
         }
         if (suffix[0]) {
             int tw = canvas_text_width(suffix, suffix_size, 1);
             int tx = cx - tw / 2;
             if (tx < 0) tx = 0;
-            draw_text_cfg(out, c, tx, y0 + ph + line_gap, suffix, suffix_size, 1);
+            canvas_draw_text(out, tx, y0 + ph + line_gap, suffix, suffix_size, 1);
         }
     }
     return 0;
