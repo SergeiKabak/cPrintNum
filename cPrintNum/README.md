@@ -738,6 +738,10 @@ bind/listen/WSAStartup пишутся в лог и завершают проце
 `204`. В `GET /config` и ответах `POST /config` есть
 `features: ["shelf-dash","qr-number","qr-module-px","tspl-raw"]`.
 `previewDir` сохраняет предпросмотр в PBM (`label_<текст>_<тики>.pbm`).
+`POST /print-barcode` повторяет прежний макет `draw_qr_label_core`: два
+одинаковых QR слева и справа, между ними текст в две строки (последние 4
+символа — жирным), поля 0.5 мм и зазор 0.125 мм, модуль QR — `qrModulePx`
+(по умолчанию 3 px) с клампингом под этикетку.
 Каталог конфига: Windows `%APPDATA%\PrintNum`, macOS
 `~/Library/Application Support/PrintNum`, Linux `~/.config/PrintNum`;
 переопределяется переменной `PRINTNUM_CONFIG_DIR`.

@@ -1149,71 +1149,126 @@ static int build_number_label(const Config *c, const char *text,
     return 0;
 }
 
-// Builds the combined QR label for /print-barcode: large QR + caption below.
+// Builds the combined QR label for /print-barcode, matching the old GDI
+// draw_qr_label_core layout: two QR codes (left and right), text centered
+// between them in two lines — the last 4 chars are bold.
 static int build_barcode_label(const Config *c, const char *text,
                                Canvas *out, LabelInfo *info) {
     int w = 0, h = 0;
     QrMatrix qr;
-    int modules, margin_x, margin_y, caption_h, qr_area_h, avail_w;
-    int mod_w, mod_h, module_px, side, qr_x, qr_y, cap_y, cap_h;
+    int qr_modules, margin_x, gap_between, prefix_size, suffix_size;
+    int module_px, qr_side, left_x, right_x, qr_y;
+    int n, split, quiet_px, text_gap, center_left, center_right, center_w, cx;
+    char prefix[256], suffix[256];
     if (info) memset(info, 0, sizeof(*info));
     if (paper_to_px(c, &w, &h, NULL, NULL) != 0) return -1;
     if (qr_encode_text(text, &qr) != 0) return -1;
     if (canvas_init(out, w, h) != 0) return -1;
     canvas_clear(out);
 
-    modules = qr.size + 8;
-    margin_x = w * 5 / 100;
-    margin_y = h * 5 / 100;
+    qr_modules = qr.size + 8; /* quiet zone 4 modules on each side */
+    margin_x = (int)(0.5 / 25.4 * 203.0 + 0.5);          /* 0.5 mm = 4 px */
     if (margin_x < 1) margin_x = 1;
-    if (margin_y < 1) margin_y = 1;
-    caption_h = h * 20 / 100;
-    if (caption_h < 8) caption_h = 8;
-    if (2 * margin_y + caption_h >= h) {
-        margin_y = 1;
-        caption_h = h / 4;
-        if (caption_h < 8) caption_h = 8;
-    }
-    qr_area_h = h - 2 * margin_y - caption_h;
-    if (qr_area_h < 1) qr_area_h = 1;
-    avail_w = w - 2 * margin_x;
-    if (avail_w < 1) avail_w = 1;
+    gap_between = (int)(0.125 / 25.4 * 203.0 + 0.5);     /* 0.125 mm = 1 px */
+    if (gap_between < 0) gap_between = 0;
+    prefix_size = (int)(4.0 / 25.4 * 203.0 + 0.5);       /* 4 mm = 32 px */
+    suffix_size = (int)(6.0 / 25.4 * 203.0 + 0.5);       /* 6 mm = 48 px */
+    if (prefix_size < 8) prefix_size = 8;
+    if (suffix_size < 10) suffix_size = 10;
 
-    mod_w = avail_w / modules;
-    mod_h = qr_area_h / modules;
-    module_px = mod_w < mod_h ? mod_w : mod_h;
-    if (module_px < 1) module_px = 1;
-    side = modules * module_px;
-    qr_x = (w - side) / 2;
-    qr_y = margin_y + (qr_area_h - side) / 2;
-    if (qr_x < 0) qr_x = 0;
-    if (qr_y < margin_y) qr_y = margin_y;
+    /* Module size: configured qrModulePx (clamped to fit), or 0 = auto. */
+    if (c->qr_module_px > 0) {
+        module_px = (int)c->qr_module_px;
+        if (module_px > 8) module_px = 8;
+    } else {
+        const int min_text_w = 88;
+        int avail_w = w - 2 * margin_x - min_text_w;
+        int avail_h = h - 4;
+        int by_w = avail_w > 0 ? avail_w / (2 * qr_modules) : 0;
+        int by_h = avail_h > 0 ? avail_h / qr_modules : 0;
+        module_px = by_w < by_h ? by_w : by_h;
+        if (module_px < 1) module_px = 1;
+    }
+    {
+        const int min_text_w = 88;
+        int avail_w = w - 2 * margin_x - min_text_w;
+        int avail_h = h - 4;
+        int max_w = avail_w > 0 ? avail_w / (2 * qr_modules) : 0;
+        int max_h = avail_h > 0 ? avail_h / qr_modules : 0;
+        if (module_px > max_w) module_px = max_w;
+        if (module_px > max_h) module_px = max_h;
+        if (module_px < 1) module_px = 1;
+    }
+    if (module_px < 2) {
+        log_line("WARNING: QR module_px < 2, may be unreadable");
+    }
+
+    qr_side = qr_modules * module_px;
+    left_x = margin_x;
+    right_x = w - margin_x - qr_side;
+    qr_y = (h - qr_side) / 2;
+    if (left_x < 0) left_x = 0;
+    if (right_x < left_x) right_x = left_x;
     if (qr_y < 0) qr_y = 0;
 
-    canvas_draw_qr(out, &qr,
-                   qr_x + 4 * module_px, qr_y + 4 * module_px, module_px);
+    canvas_draw_qr(out, &qr, left_x + 4 * module_px, qr_y + 4 * module_px,
+                   module_px);
+    canvas_draw_qr(out, &qr, right_x + 4 * module_px, qr_y + 4 * module_px,
+                   module_px);
     if (info) {
         info->has_qr = 1;
         info->qr_size = qr.size;
         info->qr_module_px = module_px;
-        info->qr_side_px = side;
+        info->qr_side_px = qr_side;
     }
 
-    // Caption area below QR (if it fits).
-    cap_y = h - margin_y - caption_h;
-    if (cap_y < qr_y + side) cap_y = qr_y + side;
-    if (cap_y < 0) cap_y = 0;
-    cap_h = h - margin_y - cap_y;
-    if (cap_h >= 8) {
-        int sz = fit_text_size(text, avail_w, cap_h, 0, cap_h);
-        int tw = canvas_text_width(text, sz, 0);
-        int th = canvas_text_height(sz);
-        if (tw <= avail_w && th <= cap_h) {
-            int tx = (w - tw) / 2;
-            int ty = cap_y + (cap_h - th) / 2;
+    /* Center area between the two QRs: prefix (all but last 4 chars) on the
+     * first line, suffix (last 4 chars) bold on the second line. */
+    quiet_px = 4 * module_px;
+    text_gap = 2 * module_px + gap_between;
+    center_left = left_x + quiet_px + qr.size * module_px + text_gap;
+    center_right = right_x + quiet_px - text_gap;
+    center_w = center_right - center_left;
+    cx = (center_left + center_right) / 2;
+
+    n = (int)strlen(text);
+    split = n > 4 ? n - 4 : 0;
+    if (split > 255) split = 255;
+    memcpy(prefix, text, (size_t)split);
+    prefix[split] = 0;
+    {
+        int slen = n - split;
+        if (slen > 255) slen = 255;
+        memcpy(suffix, text + split, (size_t)slen);
+        suffix[slen] = 0;
+    }
+
+    if (center_w > 0 && (prefix[0] || suffix[0])) {
+        int ph, sh, line_gap, total_h, y0;
+        while (prefix[0] && prefix_size > 8 &&
+               canvas_text_width(prefix, prefix_size, 0) > center_w) {
+            prefix_size--;
+        }
+        while (suffix[0] && suffix_size > 10 &&
+               canvas_text_width(suffix, suffix_size, 1) > center_w) {
+            suffix_size--;
+        }
+        ph = canvas_text_height(prefix_size);
+        sh = canvas_text_height(suffix_size);
+        line_gap = 2;
+        total_h = ph + line_gap + sh;
+        y0 = (h - total_h) / 2;
+        if (prefix[0]) {
+            int tw = canvas_text_width(prefix, prefix_size, 0);
+            int tx = cx - tw / 2;
             if (tx < 0) tx = 0;
-            if (ty < 0) ty = 0;
-            canvas_draw_text(out, tx, ty, text, sz, 0);
+            canvas_draw_text(out, tx, y0, prefix, prefix_size, 0);
+        }
+        if (suffix[0]) {
+            int tw = canvas_text_width(suffix, suffix_size, 1);
+            int tx = cx - tw / 2;
+            if (tx < 0) tx = 0;
+            canvas_draw_text(out, tx, y0 + ph + line_gap, suffix, suffix_size, 1);
         }
     }
     return 0;
