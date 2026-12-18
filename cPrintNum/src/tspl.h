@@ -18,6 +18,14 @@ typedef struct {
     int copies;       /* default 1 */
     int density;      /* 0 = printer default */
     int speed;        /* 0 = printer default */
+    /* Optional native TSPL TEXT command (e.g. font "7" = OCR-B 21x27).
+     * Emitted after BITMAP data, before PRINT, when font[0] && text[0]. */
+    const char *text;
+    int text_x;
+    int text_y;
+    int text_x_mul;
+    int text_y_mul;
+    char font[16];
 } TsplOptions;
 
 void tspl_options_default(TsplOptions *opt);

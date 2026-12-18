@@ -449,6 +449,7 @@ typedef struct {
     long raw_port;
     char raw_init_hex[256];
     char preview_dir[PATH_CAP];
+    char tspl_font[16];      /* "raster" (default) or native TSPL font "1".."8" ("7"=OCR-B) */
     char papers[MAX_PAPERS][32];
     int papers_count;
 } Config;
@@ -481,6 +482,7 @@ static void cfg_defaults(Config *c) {
     c->raw_port = 9100;
     c->raw_init_hex[0] = 0;
     c->preview_dir[0] = 0;
+    str_copy(c->tspl_font, sizeof(c->tspl_font), "raster");
     c->papers_count = 8;
     for (int i = 0; i < c->papers_count; i++) {
         str_copy(c->papers[i], sizeof(c->papers[i]), def[i]);
@@ -557,6 +559,8 @@ static void apply_config_json(const char *json, Config *c) {
         str_copy(c->raw_init_hex, sizeof(c->raw_init_hex), tmp);
     if (json_str(json, "previewDir", tmp, sizeof(c->preview_dir)))
         str_copy(c->preview_dir, sizeof(c->preview_dir), tmp);
+    if (json_str(json, "tsplFont", tmp, sizeof(c->tspl_font)))
+        str_copy(c->tspl_font, sizeof(c->tspl_font), tmp);
     v = c->label_gap_mm_x10;
     if (json_long(json, "labelGapMm", &v)) {
         if (v < 0) v = 0;
@@ -599,6 +603,7 @@ static void cfg_to_json_jb(Jb *j, const Config *c, int with_features) {
     jb_puts(j, ",\"rawHost\":"); jb_put_json_str(j, c->raw_host);
     jb_puts(j, ",\"rawInitHex\":"); jb_put_json_str(j, c->raw_init_hex);
     jb_puts(j, ",\"previewDir\":"); jb_put_json_str(j, c->preview_dir);
+    jb_puts(j, ",\"tsplFont\":"); jb_put_json_str(j, c->tspl_font);
     jb_puts(j, ",\"labelGapMm\":"); jb_put_ll(j, c->label_gap_mm_x10);
     jb_puts(j, ",\"rawXOffsetMm\":"); jb_put_ll(j, c->raw_x_offset_mm_x10);
     jb_puts(j, ",\"rawPort\":"); jb_put_ll(j, c->raw_port);
@@ -610,7 +615,7 @@ static void cfg_to_json_jb(Jb *j, const Config *c, int with_features) {
     jb_puts(j, "]");
     if (with_features) {
         jb_puts(j, ",\"features\":[\"shelf-dash\",\"qr-number\","
-                   "\"qr-module-px\",\"tspl-raw\"]");
+                   "\"qr-module-px\",\"tspl-raw\",\"tspl-font\"]");
     }
     jb_puts(j, "}");
 }
@@ -934,6 +939,11 @@ typedef struct {
     int qr_size;       // modules per side (without quiet zone)
     int qr_module_px;
     int qr_side_px;    // (qr_size + 8) * qr_module_px
+    int has_native_text;
+    char native_text[256];
+    char native_font[16];
+    int native_x, native_y;
+    int native_xmul, native_ymul;
 } LabelInfo;
 
 static int parse_paper(const char *s, int *w_mm, int *h_mm) {
@@ -1077,6 +1087,63 @@ static void draw_centered_text(Canvas *c, const Config *cfg, const char *text,
     }
 }
 
+/* TSPL built-in font cell sizes at multiplier 1 (from TSPL/TSPL2 manual). */
+static int tspl_font_cell(const char *font, int *cw, int *ch) {
+    if (!font || !font[0]) return 0;
+    if (strcmp(font, "1") == 0) { *cw = 8;  *ch = 12; return 1; }
+    if (strcmp(font, "2") == 0) { *cw = 12; *ch = 20; return 1; }
+    if (strcmp(font, "3") == 0) { *cw = 16; *ch = 24; return 1; }
+    if (strcmp(font, "4") == 0) { *cw = 24; *ch = 32; return 1; }
+    if (strcmp(font, "5") == 0) { *cw = 32; *ch = 48; return 1; }
+    if (strcmp(font, "6") == 0) { *cw = 14; *ch = 19; return 1; }
+    if (strcmp(font, "7") == 0) { *cw = 21; *ch = 27; return 1; } /* OCR-B */
+    if (strcmp(font, "8") == 0) { *cw = 21; *ch = 27; return 1; }
+    return 0;
+}
+
+static int tspl_font_is_native(const Config *c) {
+    if (!c || !c->tspl_font[0]) return 0;
+    if (strcmp(c->tspl_font, "raster") == 0) return 0;
+    if (strcmp(c->tspl_font, "0") == 0) return 0;
+    {
+        int cw, ch;
+        return tspl_font_cell(c->tspl_font, &cw, &ch);
+    }
+}
+
+/* Fits native TSPL TEXT into an area with integer multipliers and centers it.
+ * Returns 1 if layout stored in info, 0 if it does not fit (raster fallback). */
+static int layout_native_text(LabelInfo *info, const Config *c,
+                              const char *text, int area_x, int area_y,
+                              int area_w, int area_h) {
+    int cw = 0, ch = 0, n, mx, my, m, tw, th, x, y;
+    long long base_w;
+    if (!info || !text || !text[0] || area_w <= 0 || area_h <= 0) return 0;
+    if (!tspl_font_cell(c->tspl_font, &cw, &ch)) return 0;
+    n = (int)strlen(text);
+    if (n <= 0 || n > 200) return 0;
+    base_w = (long long)n * (long long)cw;
+    mx = (int)((long long)area_w / base_w);
+    my = area_h / ch;
+    m = mx < my ? mx : my;
+    if (m < 1) return 0;
+    if (m > 8) m = 8;
+    tw = (int)base_w * m;
+    th = ch * m;
+    x = area_x + (area_w - tw) / 2;
+    y = area_y + (area_h - th) / 2;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    info->has_native_text = 1;
+    str_copy(info->native_text, sizeof(info->native_text), text);
+    str_copy(info->native_font, sizeof(info->native_font), c->tspl_font);
+    info->native_x = x;
+    info->native_y = y;
+    info->native_xmul = m;
+    info->native_ymul = m;
+    return 1;
+}
+
 // Builds the "cell number + optional QR" label.
 static int build_number_label(const Config *c, const char *text,
                               const char *qr_text, Canvas *out,
@@ -1159,8 +1226,12 @@ static int build_number_label(const Config *c, const char *text,
                 area_x = 0;
                 area_w = text_w;
             }
-            draw_centered_text(out, c, text, area_x, area_y, area_w, area_h,
-                               bold, c->end_line, area_h);
+            if (!(tspl_font_is_native(c) &&
+                  layout_native_text(info, c, text, area_x, area_y,
+                                     area_w, area_h))) {
+                draw_centered_text(out, c, text, area_x, area_y, area_w, area_h,
+                                   bold, c->end_line, area_h);
+            }
         }
     } else {
         int margin_x = w * 5 / 100;
@@ -1179,8 +1250,12 @@ static int build_number_label(const Config *c, const char *text,
             area_h = h;
         }
         bold = number_is_bold(c, text);
-        draw_centered_text(out, c, text, margin_x, margin_y, area_w, area_h,
-                           bold, c->end_line, area_h);
+        if (!(tspl_font_is_native(c) &&
+              layout_native_text(info, c, text, margin_x, margin_y,
+                                 area_w, area_h))) {
+            draw_centered_text(out, c, text, margin_x, margin_y, area_w, area_h,
+                               bold, c->end_line, area_h);
+        }
     }
     return 0;
 }
@@ -1310,7 +1385,8 @@ static int build_barcode_label(const Config *c, const char *text,
     return 0;
 }
 
-static int make_tspl_options(const Config *c, TsplOptions *opt) {
+static int make_tspl_options(const Config *c, const LabelInfo *info,
+                             TsplOptions *opt) {
     int wm = 0, hm = 0;
     if (!parse_paper(c->paper, &wm, &hm)) return -1;
     tspl_options_default(opt);
@@ -1323,6 +1399,14 @@ static int make_tspl_options(const Config *c, TsplOptions *opt) {
     }
     opt->direction = 1;
     opt->copies = 1;
+    if (info && info->has_native_text) {
+        opt->text = info->native_text;
+        opt->text_x = info->native_x;
+        opt->text_y = info->native_y;
+        opt->text_x_mul = info->native_xmul;
+        opt->text_y_mul = info->native_ymul;
+        str_copy(opt->font, sizeof(opt->font), info->native_font);
+    }
     return 0;
 }
 
@@ -1405,13 +1489,13 @@ static int save_preview_label(const Config *c, const char *text,
     return 0;
 }
 
-static int print_label_canvas(const Config *c, Canvas *cv) {
+static int print_label_canvas(const Config *c, Canvas *cv, const LabelInfo *info) {
     TsplOptions opt;
     uint8_t *buf = NULL;
     size_t len = 0;
     int trc;
 
-    if (make_tspl_options(c, &opt) != 0) return -1;
+    if (make_tspl_options(c, info, &opt) != 0) return -1;
     if (tspl_build(cv, &opt, &buf, &len) != 0) {
         log_line("print: tspl_build failed");
         return -1;
@@ -1843,11 +1927,12 @@ static void handle_request(pn_socket_t s, Request *r) {
 
             {
                 Canvas cv;
-                if (build_number_label(&g_cfg, clean, qr_text, &cv, NULL) != 0) {
+                LabelInfo info;
+                if (build_number_label(&g_cfg, clean, qr_text, &cv, &info) != 0) {
                     send_text(s, 500, "print failed");
                     return;
                 }
-                if (print_label_canvas(&g_cfg, &cv) == 0)
+                if (print_label_canvas(&g_cfg, &cv, &info) == 0)
                     send_text(s, 200, "OK");
                 else
                     send_text(s, 500, "print failed");
@@ -1888,11 +1973,12 @@ static void handle_request(pn_socket_t s, Request *r) {
             }
             {
                 Canvas cv;
-                if (build_barcode_label(&g_cfg, text, &cv, NULL) != 0) {
+                LabelInfo info;
+                if (build_barcode_label(&g_cfg, text, &cv, &info) != 0) {
                     send_text(s, 500, "print failed");
                     return;
                 }
-                if (print_label_canvas(&g_cfg, &cv) == 0)
+                if (print_label_canvas(&g_cfg, &cv, &info) == 0)
                     send_text(s, 200, "OK");
                 else
                     send_text(s, 500, "print failed");
@@ -2029,7 +2115,7 @@ static int cli_tspl_dump(const char *text, const char *qr_arg,
         fprintf(stderr, "layout failed\n");
         return 1;
     }
-    if (make_tspl_options(&g_cfg, &opt) != 0) {
+    if (make_tspl_options(&g_cfg, &info, &opt) != 0) {
         canvas_free(&cv);
         fprintf(stderr, "invalid paper\n");
         return 1;

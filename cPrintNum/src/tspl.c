@@ -24,6 +24,12 @@ void tspl_options_default(TsplOptions *opt)
     opt->copies = 1;
     opt->density = 0;
     opt->speed = 0;
+    opt->text = NULL;
+    opt->text_x = 0;
+    opt->text_y = 0;
+    opt->text_x_mul = 1;
+    opt->text_y_mul = 1;
+    opt->font[0] = 0;
 }
 
 int tspl_build(const Canvas *canvas, const TsplOptions *opt,
@@ -166,6 +172,64 @@ int tspl_build(const Canvas *canvas, const TsplOptions *opt,
 
     header_len = (size_t)hn;
     tail_len = (size_t)tn;
+    /* Optional native TEXT command (font "7" OCR-B etc.) after bitmap. */
+    {
+        int has_text = (opt->text && opt->text[0] && opt->font[0]);
+        char text_line[512];
+        int xmul = opt->text_x_mul > 0 ? opt->text_x_mul : 1;
+        int ymul = opt->text_y_mul > 0 ? opt->text_y_mul : 1;
+        if (has_text) {
+            size_t esc = 0;
+            for (const char *q = opt->text; *q; q++) {
+                if (*q == '"' || *q == '\\') esc++;
+                esc++;
+            }
+            if (esc > 400) return -1;
+            int pfx = snprintf(text_line, sizeof(text_line),
+                               "\r\nTEXT %d,%d,\"%s\",0,%d,%d,\"",
+                               opt->text_x, opt->text_y, opt->font, xmul, ymul);
+            if (pfx <= 0 || (size_t)pfx >= sizeof(text_line)) return -1;
+            /* Build full TEXT line into heap in second phase? Simpler: store
+             * escaped into local buffer (max 400*2+128 < 1024). */
+            char line[1024];
+            size_t lp = 0;
+            memcpy(line, text_line, (size_t)pfx);
+            lp = (size_t)pfx;
+            for (const char *q = opt->text; *q && lp + 3 < sizeof(line); q++) {
+                if (*q == '"' || *q == '\\') line[lp++] = '\\';
+                line[lp++] = *q;
+            }
+            if (lp + 1 >= sizeof(line)) return -1;
+            line[lp++] = '"';
+            if (header_len > SIZE_MAX - data_len ||
+                header_len + data_len > SIZE_MAX - lp ||
+                header_len + data_len + lp > SIZE_MAX - tail_len) {
+                return -1;
+            }
+            total = header_len + data_len + lp + tail_len;
+            if (total > TSPL_MAX_PACKET || total > (64u * 1024u * 1024u)) return -1;
+            buf = (uint8_t *)malloc(total);
+            if (!buf) return -1;
+            memcpy(buf, header, header_len);
+            /* copy bitmap with inversion below via helper? do inline */
+            {
+                int src_stride = canvas->stride;
+                uint8_t *dst = buf + header_len;
+                if (src_stride <= 0) src_stride = stride;
+                if (src_stride < stride) { free(buf); return -1; }
+                for (y = 0; y < rows; y++) {
+                    const uint8_t *src = canvas->pixels + y * (size_t)src_stride;
+                    for (size_t x = 0; x < (size_t)stride; x++)
+                        dst[y * (size_t)stride + x] = (uint8_t)(~src[x]);
+                }
+            }
+            memcpy(buf + header_len + data_len, line, lp);
+            memcpy(buf + header_len + data_len + lp, tail, tail_len);
+            *out_buf = buf;
+            *out_len = total;
+            return 0;
+        }
+    }
     if (header_len > SIZE_MAX - data_len ||
         header_len + data_len > SIZE_MAX - tail_len) {
         return -1;
