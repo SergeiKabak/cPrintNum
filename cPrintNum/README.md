@@ -718,8 +718,10 @@ bind/listen/WSAStartup пишутся в лог и завершают проце
 | `transport.h` | Платформенная граница: `init/shutdown`, `list_printers`, `send_raw`, `last_error` |
 | `transport_win.c` | Windows: USB-принтеры через SetupAPI (`GUID_DEVINTERFACE_USBPRINT`) + спулер RAW (`OpenPrinterA`/`StartDocPrinterA`/`WritePrinter`) |
 | `transport_mac.c` | macOS: IOKit USB + CUPS RAW |
+| `transport_linux.c` | Linux: прямой USB через `libusb-1.0` (класс Printer 7, Bulk OUT endpoint, авто-detach `usblp`) |
 | `../build_win.sh` | Сборка MinGW-w64 (`CC=x86_64-w64-mingw32-gcc`), результат `dist/printnum-win7.exe` |
 | `../build_mac.sh` | Сборка Clang (`clang`, IOKit/CoreFoundation/cups), результат `dist/printnum-mac` |
+| `../build_linux.sh` | Сборка gcc + `-lusb-1.0`, результат `dist/printnum-linux` |
 | `../tests/` | `test_core.c` (юнит-тест ядра без транспорта), `test_transport_stub.c` (заглушка транспорта), `smoke_tspl.sh` (CLI + HTTP smoke на Linux/macOS) |
 
 **Архитектура.** `canvas` рисует этикетку в 1-bit буфере (1 = чёрный,
@@ -776,6 +778,8 @@ bind/listen/WSAStartup пишутся в лог и завершают проце
 CC=x86_64-w64-mingw32-gcc ./build_win.sh      # -> dist/printnum-win7.exe
 # macOS
 ./build_mac.sh                                # -> dist/printnum-mac
+# Linux (нужен libusb-1.0-0-dev)
+./build_linux.sh                              # -> dist/printnum-linux
 # Юнит-тест ядра без транспорта (Linux/macOS)
 gcc -O2 -Wall -Wextra -Werror -Isrc src/qr.c src/canvas.c src/tspl.c tests/test_core.c -o /tmp/test_core && /tmp/test_core
 # Smoke CLI + HTTP с транспортной заглушкой (Linux/macOS, нужен curl)
@@ -791,7 +795,15 @@ sh tests/smoke_tspl.sh
   только структура TSPL-потока, PBM-предпросмотр, сборка под Windows/macOS и
   HTTP/CLI smoke с заглушкой транспорта; полярность, геометрия и реальная
   печать требуют прогона на железе.
-- На Linux нет штатного транспорта печати (только заглушка для тестов).
+- Linux-транспорт использует прямой USB через `libusb-1.0` (интерфейс класса
+  Printer `bInterfaceClass == 7`, Bulk OUT endpoint). Нужен пакет
+  `libusb-1.0-0-dev` при сборке; для печати без root — udev-правило
+  (`SUBSYSTEM=="usb", ATTRS{bInterfaceClass}=="07", MODE="0666"` или `TAG+="uaccess"`).
+  Интерфейсы vendor-specific (class `0xFF`) не перечисляются — если принтер
+  не виден в `--list-printers`, проверьте его `lsusb -v` и при необходимости
+  добавьте класс в `find_printer_interface()`.
+- `libusb`-транспорт проверен сборкой и запуском `--list-printers` в CI/на
+  Linux-хосте; реальная отправка на USB-принтер требует железа.
 
 ---
 
