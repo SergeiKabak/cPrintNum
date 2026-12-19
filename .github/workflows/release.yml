@@ -1,14 +1,15 @@
 name: Release
 
 # Собираем всё на тег vX.Y.Z и сразу публикуем GitHub Release с файлами:
-#   PrintNum-<ver>-windows.zip, printnum-extension-<ver>.zip, exe, config, install.ps1, SHA256SUMS.txt
+#   PrintNum-<ver>-windows.zip (GDI-служба Win7 + расширение), printnum-extension-<ver>.zip,
+#   printnum-win7.exe, config.json, install.ps1, SHA256SUMS.txt,
+#   printnum-tspl-<ver>-windows.exe, printnum-tspl-<ver>-linux, printnum-tspl-<ver>-macos
 #
-#   git tag v2.2.0 && git push origin v2.2.0
-
+#   git tag v2.5.0 && git push origin v2.5.0
 on:
   push:
     tags: ["v*"]
-  # Ручной прогон: собрать и проверить архив, но не публиковать релиз.
+  # Ручной прогон: собрать и проверить архивы, но не публиковать релиз.
   workflow_dispatch:
     inputs:
       dry_run:
@@ -20,15 +21,16 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build:
+    name: Сборка (Windows/Linux + расширение)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
-      - name: Зависимости (mingw, zip)
+      - name: Зависимости (mingw, zip, gcc, libusb)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq mingw-w64 zip >/dev/null
+          sudo apt-get install -y -qq mingw-w64 zip gcc curl libusb-1.0-0-dev >/dev/null
 
       - name: Node.js
         uses: actions/setup-node@v7
@@ -45,13 +47,29 @@ jobs:
         working-directory: cPrintNum/extension
         run: npm run compile
 
-      - name: Сборка exe + расширения + релизных архивов
+      - name: Сборка exe + расширения + релизных архивов (GDI Win7)
         working-directory: cPrintNum
         run: |
           chmod +x build.sh scripts/release.sh
           ./scripts/release.sh
 
-      - name: Проверка архивов
+      - name: TSPL-сборки (Linux + Windows) и раскладка в dist/release
+        working-directory: cPrintNum
+        run: |
+          set -e
+          ./build_linux.sh
+          CC=x86_64-w64-mingw32-gcc ./build_win.sh
+
+          VER="$(grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' \
+            extension/output/chrome-mv3/manifest.json \
+            | head -1 | sed 's/.*"\([^"]*\)"$/\1/')"
+          test -n "$VER"
+          cp -f dist/printnum-linux "dist/release/printnum-tspl-${VER}-linux"
+          cp -f dist/printnum-win7.exe "dist/release/printnum-tspl-${VER}-windows.exe"
+          chmod +x "dist/release/printnum-tspl-${VER}-linux"
+          echo "TSPL-бинарники разложены для версии $VER"
+
+      - name: Проверка архивов и бинарников
         working-directory: cPrintNum/dist/release
         run: |
           set -e
@@ -60,12 +78,69 @@ jobs:
           unzip -l printnum-extension-*.zip | grep -qE '^ *[0-9]+ .* manifest\.json$'
           # exe без CRT-зависимостей
           ! x86_64-w64-mingw32-objdump -p printnum-win7.exe | grep -q api-ms-win-crt
-          echo "архивы ок"
+          test -f printnum-tspl-*-linux
+          test -f printnum-tspl-*-windows.exe
+          echo "архивы и бинарники ок"
+
+      - name: Сохранить релизные файлы
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-build
+          path: cPrintNum/dist/release
+
+  macos:
+    name: Сборка macOS (TSPL)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Сборка macOS (clang, IOKit/CoreFoundation/cups)
+        working-directory: cPrintNum
+        run: ./build_mac.sh
+
+      - name: Проверка dist/printnum-mac
+        working-directory: cPrintNum
+        run: |
+          test -f dist/printnum-mac
+          ls -l dist/printnum-mac
+
+      - name: Сохранить printnum-mac
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-macos
+          path: cPrintNum/dist/printnum-mac
+
+  publish:
+    name: Публикация релиза
+    needs: [build, macos]
+    runs-on: ubuntu-latest
+    # dry_run (ручной прогон) только собирает файлы, релиз не публикует.
+    if: ${{ github.event_name == 'push' || inputs.dry_run != true }}
+    steps:
+      - name: Скачать сборку (Linux/Windows)
+        uses: actions/download-artifact@v4
+        with:
+          name: release-build
+          path: incoming/build
+
+      - name: Скачать сборку (macOS)
+        uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: incoming/mac
+
+      - name: Добавить macOS-бинарник и пересчитать SHA256SUMS
+        run: |
+          set -e
+          VER="${GITHUB_REF_NAME#v}"
+          cp -f incoming/mac/printnum-mac "incoming/build/printnum-tspl-${VER}-macos"
+          chmod +x "incoming/build/printnum-tspl-${VER}-macos"
+          rm -f incoming/build/SHA256SUMS.txt
+          ( cd incoming/build && sha256sum * > SHA256SUMS.txt )
+          ls -lh incoming/build
 
       - name: Публикация релиза
         uses: softprops/action-gh-release@v3
-        # dry_run (ручной прогон) только собирает файлы и печатает их список.
-        if: ${{ github.event_name == 'push' || inputs.dry_run != true }}
         with:
           name: PrintNum ${{ github.ref_name }}
           generate_release_notes: true
@@ -85,9 +160,13 @@ jobs:
             Нужна только служба без расширения? Берите `printnum-win7.exe` + `config.json`.
             Расширение отдельно: `printnum-extension-${{ github.ref_name }}.zip`
             (`manifest.json` в корне — подходит для Chrome, Edge, Opera).
+
+            ## TSPL (Windows / macOS / Linux)
+
+            В релизе также лежат кроссплатформенные TSPL-сборки:
+            `printnum-tspl-*-windows.exe`, `printnum-tspl-*-linux`,
+            `printnum-tspl-*-macos`. Они печатают по TSPL (BITMAP/PRINT) через
+            USB/CUPS/спулер и поддерживают `rules.json` без пересборки расширения.
+            Подробности — в `cPrintNum/README.md` §3.16–3.17.
           files: |
-            cPrintNum/dist/release/*.zip
-            cPrintNum/dist/release/*.exe
-            cPrintNum/dist/release/config.json
-            cPrintNum/dist/release/install.ps1
-            cPrintNum/dist/release/SHA256SUMS.txt
+            incoming/build/*

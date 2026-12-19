@@ -184,7 +184,7 @@ extension/
 ├── example_files/           # CSS/JS-ассеты того дампа (в .gitignore)
 ├── node_modules/            # зависимости
 ├── wxt.config.ts            # filterEntrypoints, manifest, outDir, vite (preact alias)
-├── package.json             # v2.1.0, скрипты dev/build/compile/zip
+├── package.json             # v2.5.0, скрипты dev/build/compile/zip
 ├── package-lock.json        # npm (pnpm-lock.yaml удалён — один пакетный менеджер)
 ├── tsconfig.json            # strict, preact jsx, алиасы @ ~ @@ ~~
 ├── tailwind.config.js       # rem→px через postcss-rem-to-px (popup в px)
@@ -884,7 +884,7 @@ cat /tmp/label.tspl   # должно быть: SIZE 43 mm, 25 mm / GAP 3 mm, 0 m
 
 ### 4.1. Стек и версии
 
-`package.json` → `name: printnum`, `version: 2.1.0`, `type: module`.
+`package.json` → `name: printnum`, `version: 2.5.0`, `type: module`.
 
 | Компонент | Технология |
 |---|---|
@@ -1897,7 +1897,7 @@ Smoke-тестов API в CI нет: `wine` с i386-архитектурой н�
 не воспроизвести. Эти 27 проверок — локальные: `./wine-ctl.sh start &&
 ./wine-ctl.sh test`.
 
-Тег для релиза: `git tag v2.1.0 && git push origin v2.1.0`.
+Тег для релиза: `git tag v2.5.0 && git push origin v2.5.0` (workflow `Release` соберёт Windows/Linux/macOS-бинарники, расширение и архивы).
 
 ### Локальный минимум
 

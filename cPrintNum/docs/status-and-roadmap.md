@@ -3,8 +3,8 @@
 Документ отвечает на три вопроса: **что уже работает**, **что делаем дальше**,
 **что лежит в бэклоге и почему пока не сделано**.
 
-- Текущая версия: **v2.4.2** (тег `v2.4.2`, релиз опубликован)
-- В работе: **v2.5.0** — кроссплатформенная TSPL-служба (ветка `feat/tspl-crossplatform`)
+- Текущая версия: **v2.5.0** (тег `v2.5.0`, релиз опубликован)
+- В работе: следующий цикл (см. §2.4)
 - Репозиторий и CI/CD: <https://github.com/SergeiKabak/cPrintNum>
 - Страницы для операторов: <https://sergeikabak.github.io/cPrintNum/>
 - Техническая база знаний: [`README.md`](../README.md) (единый KB, ~1500 строк)
@@ -131,7 +131,7 @@ capture-фазе, держит баннер, перепроверяет DOM на
 - [x] релиз-ноуты: блокировка выдачи должнику, имя клиента в плашке,
       сверка ШК со списком «на выдаче».
 
-### 2.3. Версия 2.5.0 — план/в работе (`feat/tspl-crossplatform`)
+### 2.3. Версия 2.5.0 — выпущено
 
 - [x] кроссплатформенный TSPL-движок в `cPrintNum/src/` (`main.c`, `qr.c`,
       `canvas.c`, `tspl.c`, `transport_win.c`, `transport_mac.c`, заголовки);
@@ -142,10 +142,12 @@ capture-фазе, держит баннер, перепроверяет DOM на
 - [x] CLI `--tspl-dump`, `--pbm`, `--list-printers`;
 - [x] тесты `tests/test_core.c`, `tests/test_transport_stub.c`,
       `tests/smoke_tspl.sh`; CI-job'ы `tspl-linux` и `tspl-macos`;
-- [x] документация: раздел §3.16 в `README.md`;
-- [x] физическая проверка печати на IP-802BT через macOS CUPS (TSPL, USB-C): GAP 3 мм, SIZE 43×25 мм, `/print-number` и `/print-barcode` возвращают `OK`
-- [ ] реальная автозагрузка/служба вместо заглушек `/service/*`;
-- [ ] поднять версию в `extension/package.json` только к релизу 2.5.0.
+- [x] документация: раздел §3.16–3.17 в `README.md`;
+- [x] физическая проверка печати на IP-802BT через macOS CUPS (TSPL, USB-C): GAP 3 мм, SIZE 43×25 мм, `/print-number` и `/print-barcode` возвращают `OK`;
+- [x] декларативные правила перехвата Ozon (`ozonRules.ts`), загрузка `rules.json` с GitHub Pages (`rulesStore.ts`), панель правил + песочница + захват нераспознанных ответов;
+- [x] возвраты: `Entity/full-info` → `article.address` `Возврат-27` → `-27`;
+- [x] версия в `extension/package.json` поднята до 2.5.0;
+- [ ] реальная автозагрузка/служба вместо заглушек `/service/*` (перенесено в бэклог).
 
 ### 2.4. Что дальше (2.3.0, кандидаты)
 
@@ -184,7 +186,7 @@ capture-фазе, держит баннер, перепроверяет DOM на
 |---|---|
 | Связь с прежним репозиторием (`kirill18734/PrintNum`) | **решено не поддерживать**: проект живёт в `SergeiKabak/cPrintNum` отдельно, старые ветки и remote `upstream` удалены |
 | Переезд на домен/сайт с инструкцией | GitHub Pages пока хватает |
-| Порт службы под macOS/Linux | **в работе в 2.5.0** (`feat/tspl-crossplatform`): TSPL-движок в `src/`, транспорт Windows/macOS, Linux — сборка/тесты с заглушкой; физическая проверка на IP-802BT проведена через macOS CUPS (USB-C) |
+| Порт службы под macOS/Linux | **сделано в 2.5.0**: TSPL-движок в `src/`, транспорт Windows/macOS/Linux; физическая проверка на IP-802BT проведена через macOS CUPS (USB-C) |
 | Firefox-порт | нужен прокси вместо `world: "MAIN"`, аудитория ПВЗ — 0 |
 | Мультипринтер (разные принтеры на ячейки/QR) | запросов не было; усложняет C-службу |
 | Автообновление расширения | вне магазинов Chrome не обновляет unpacked; реально только через магазин |
@@ -235,8 +237,7 @@ Ozon** (иначе работает старый `pageHook`).
 
 | Версия | Что вошло |
 |---|---|
-| **2.5.0** (в работе) | Ветка `feat/tspl-crossplatform`: кроссплатформенный TSPL-движок в `cPrintNum/src/` (`main.c`, `qr.c`, `canvas.c`, `tspl.c`, `transport_win.c`, `transport_mac.c`); TSPL-команды `SIZE`/`GAP`/`DIRECTION`/`CLS`/`BITMAP`/`PRINT` (0 = чёрный), PBM-предпросмотр, CLI `--tspl-dump`/`--pbm`/`--list-printers`; API и `features` с `tspl-raw` сохранены; `build_win.sh`/`build_mac.sh`; тесты `tests/` и CI-job'ы `tspl-linux`/`tspl-macos`; служба/автозагрузка — заглушки, физическая проверка на IP-802BT проведена через macOS CUPS (USB-C); версия в `package.json` пока 2.4.2 |
-| **2.5.0 (в работе)** | Ветка `feat/tspl-crossplatform`: кроссплатформенная TSPL-печать (Win/macOS/Linux), QR (Nayuki), 1-bit canvas + шахматка/обводка, TSPL `BITMAP` + нативный `TEXT` font `"7"` OCR-B, транспорт Windows USB/Spooler, macOS IOKit/CUPS, Linux libusb-1.0, тесты и CI `tspl-*` |
+| **2.5.0** | Кроссплатформенная TSPL-печать (Windows/macOS/Linux): движок `src/` (`main.c`, `qr.c`, `canvas.c`, `tspl.c`, `transport_{win,mac,linux}.c`), QR Nayuki, 1-bit canvas + шахматка/обводка, TSPL `BITMAP` + нативный `TEXT` font `"7"` OCR-B, GAP 3 мм по умолчанию, USB/Spooler/CUPS/libusb, CLI `--tspl-dump`/`--pbm`/`--list-printers`, тесты и CI `tspl-*`, физическая проверка на IP-802BT (macOS CUPS); расширение: декларативные правила перехвата (`ozonRules.ts`), `rules.json` с GitHub Pages (`rulesStore.ts`, TTL/ETag/fallback), панель правил + песочница + захват нераспознанных ответов, возвраты `Entity/full-info` (`Возврат-27` → `-27`) |
 | **2.4.2** | Дефолт URL приёмки уточнён на точный путь Ozon `/p-api/inbound/Receive/ReceiveByScanV2` (в `receiveUrl` и README/popup placeholder); матчинг по-прежнему `url.includes(receiveUrl)` |
 | **2.4.1** | API приёмки Ozon: поддержан `POST /p-api/inbound/Receive/ReceiveByScanV2`; в popup добавлены настройки «Приёмка по скану: URL и поля ответа» — `receiveUrl`, `receiveAddressPath`, `receiveQrPath` (JSON-path с `[*]`/`[0]`/`[]`); QR приёмки берётся из `article.articles[].article.label` ответа, fallback — `Entity/Find`; встроенный структурный разбор оставлен для пустых путей; настройки прокидываются в `pageHook` через `SETTINGS`; тесты на реальном JSON из Ozon |
 | **2.4.0** | QR-энкодер переведён на Nayuki qrcodegen (без malloc/CRT), добавлен быстрый bitset-скоринг масок для v1–v3 (u32) и v4–v10 (u64), GF(256) exp/log для Рида–Соломона, выбор версии по фактическому режиму, `-O2`; новый параметр `qrModulePx` (default 3 px = 0.375 мм, −44% чёрных точек QR, 0=авто, 4=прежний вид); исправления аудита (checked-арифметика/UB, handle leak, fail-open запись, safe LE BMP, checked ByteBuf, строгий JSON/строки/лог); синхронизировано превью расширения (режим/версия, ASCII 32..126); добавлена Windows-джоба CI `windows-smoke` (CLI-демо, API, previewDir, config) |
