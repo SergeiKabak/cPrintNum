@@ -16,6 +16,8 @@ declare const chrome: any;
 import { AUTO_PRINT_KEY, normalizeAutoPrint } from "@/utils/autoPrintSettings";
 import {
   DEFAULT_RULES,
+  RULES_CAPTURE_KEY,
+  RULES_CAPTURED_KEY,
   RULES_CONFIG_KEY,
   normalizeRulesConfig,
 } from "@/utils/ozonRules";
@@ -66,7 +68,13 @@ export default defineContentScript({
     /** Сообщает pageHook текущие настройки (у него нет доступа к chrome.storage). */
     const pushSettings = () => {
       chrome.storage.local.get(
-        [SCAN_GUARD_KEY, FOREIGN_GUARD_KEY, AUTO_PRINT_KEY, RULES_CONFIG_KEY],
+        [
+          SCAN_GUARD_KEY,
+          FOREIGN_GUARD_KEY,
+          AUTO_PRINT_KEY,
+          RULES_CONFIG_KEY,
+          RULES_CAPTURE_KEY,
+        ],
         (stored: any) => {
           foreignGuard = stored?.[FOREIGN_GUARD_KEY] !== false;
           const auto = normalizeAutoPrint(stored?.[AUTO_PRINT_KEY]);
@@ -83,6 +91,7 @@ export default defineContentScript({
                 receiveAddressPath: auto.receiveAddressPath,
                 receiveQrPath: auto.receiveQrPath,
                 rules: rulesConfig.rules,
+                capture: stored?.[RULES_CAPTURE_KEY] === true,
               },
             },
             location.origin,
@@ -118,7 +127,8 @@ export default defineContentScript({
         changes?.[SCAN_GUARD_KEY] ||
         changes?.[FOREIGN_GUARD_KEY] ||
         changes?.[AUTO_PRINT_KEY] ||
-        changes?.[RULES_CONFIG_KEY]
+        changes?.[RULES_CONFIG_KEY] ||
+        changes?.[RULES_CAPTURE_KEY]
       ) {
         pushSettings();
       }
@@ -327,6 +337,31 @@ export default defineContentScript({
         if (!code) return;
         showToast(`ШК не найден на выдаче\nКод: ${code}\nЗапрос в Ozon не отправлен`, "warn", 0);
         console.info(`[PrintNum:scan] заблокирован запрос со ШК ${code}`);
+        return;
+      }
+
+      if (data.type === "CAPTURE") {
+        const p = data.payload;
+        if (!p || typeof p.url !== "string" || typeof p.json !== "string") return;
+        try {
+          const item = {
+            url: p.url.slice(0, 512),
+            at: typeof p.at === "number" ? p.at : Date.now(),
+            json: p.json.slice(0, 60000),
+          };
+          chrome.storage.local.get([RULES_CAPTURED_KEY], (stored: any) => {
+            const list = Array.isArray(stored?.[RULES_CAPTURED_KEY])
+              ? stored[RULES_CAPTURED_KEY]
+              : [];
+            const next = [
+              item,
+              ...list.filter((x: any) => !(x?.url === item.url && x?.json === item.json)),
+            ].slice(0, 20);
+            chrome.storage.local.set({ [RULES_CAPTURED_KEY]: next });
+          });
+        } catch {
+          // ignore
+        }
         return;
       }
 

@@ -82,7 +82,7 @@ export default defineBackground({
       }
 
       if (message?.action === "rulesRefresh") {
-        refreshRules(false)
+        refreshRules(message.force === true)
           .then((state) =>
             sendResponse?.({
               ok: true,

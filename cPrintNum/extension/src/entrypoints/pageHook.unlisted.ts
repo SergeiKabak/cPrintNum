@@ -276,6 +276,8 @@ export default defineUnlistedScript({
     const receiveConfig: ReceiveExtractionConfig = { ...DEFAULT_RECEIVE_EXTRACTION };
     /** Активные правила разбора (встроенные или из rules.json). */
     let activeRules: OzonRule[] = DEFAULT_RULES.rules;
+    /** Захватывать ли нераспознанные ответы Ozon (диагностика/новые правила). */
+    let captureEnabled = false;
     const isReceiveUrl = (url: string) =>
       !!receiveConfig.receiveUrl && url.includes(receiveConfig.receiveUrl);
     const STORES_CURRENT = "/api2/stores/current";
@@ -630,6 +632,42 @@ export default defineUnlistedScript({
       if (placement.endpoint === "resolve") postOrder(placement.qr);
     };
 
+    /**
+     * Захват нераспознанных ответов Ozon (для диагностики/новых правил).
+     * Пишем только API-ответы, которые НЕ относятся к известным правилам и
+     * служебным контурам (сессии/выдачи). Полезная нагрузка отправляется в
+     * isolated content script, он кладёт её в chrome.storage.local.
+     */
+    const maybeCapture = (url: string, data: unknown) => {
+      if (!captureEnabled) return;
+      if (!/\/(api2|p-api)\//.test(url)) return;
+      if (
+        url.includes(SESSIONS_ENDPOINT) ||
+        url.includes(POSTINGS_ENDPOINT) ||
+        url.includes(SEARCH_ENDPOINT) ||
+        url.includes(STORES_CURRENT) ||
+        url.includes(STORES_SELECT)
+      ) {
+        return;
+      }
+      // Известные эндпоинты (даже если ответ не дал размещение) не захватываем.
+      if (isInterestingUrl(url, receiveConfig, activeRules)) return;
+
+      let json = "";
+      try {
+        json = JSON.stringify(data);
+      } catch {
+        return;
+      }
+      if (!json) return;
+      if (json.length > 60000) json = json.slice(0, 60000);
+
+      window.postMessage(
+        { source: "PrintNum", type: "CAPTURE", payload: { url, at: Date.now(), json } },
+        location.origin,
+      );
+    };
+
     // Настройка из popup (chrome.storage доступен только в isolated world).
     window.addEventListener("message", (event: MessageEvent) => {
       if (event.source !== window) return;
@@ -641,6 +679,9 @@ export default defineUnlistedScript({
       }
       if (typeof p?.foreignGuard === "boolean") {
         foreignGuardEnabled = p.foreignGuard;
+      }
+      if (typeof p?.capture === "boolean") {
+        captureEnabled = p.capture;
       }
       if (typeof p?.receiveUrl === "string") {
         receiveConfig.receiveUrl = p.receiveUrl.trim().slice(0, 256);
@@ -726,10 +767,12 @@ export default defineUnlistedScript({
           if (this.status < 200 || this.status >= 300) return;
 
           const url = this.responseURL || xhrUrls.get(this) || "";
-          if (!shouldHandle(url)) return;
-
           const isText = this.responseType === "" || this.responseType === "text";
-          handle(url, readJson(this), xhrBodies.get(this), isText ? this.responseText : undefined);
+          const parsed = readJson(this);
+          if (shouldHandle(url)) {
+            handle(url, parsed, xhrBodies.get(this), isText ? this.responseText : undefined);
+          }
+          maybeCapture(url, parsed);
         } catch {
           // Ошибка разбора не должна ломать страницу Ozon.
         }
@@ -802,8 +845,12 @@ export default defineUnlistedScript({
 
         return (originalFetch as any).apply(this, args).then(async (response: Response) => {
           try {
-            if (response.ok && shouldHandle(url)) {
-              handle(url, await response.clone().json(), body);
+            if (response.ok) {
+              const parsed = await response.clone().json();
+              if (shouldHandle(url)) {
+                handle(url, parsed, body);
+              }
+              maybeCapture(url, parsed);
             }
           } catch {
             // ignore

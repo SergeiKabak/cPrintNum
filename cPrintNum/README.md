@@ -151,6 +151,7 @@ extension/
 │   │       ├── statusPrinting.tsx   # GET / → «Печать активна/не активна»
 │   │       ├── PrintSettingsPanel.tsx # GET/POST /config, /papers, /listPrinters, /service*
 │   │       ├── AutoPrintPanel.tsx   # режим автопечати в chrome.storage (autoPrint)
+│   │       ├── RulesPanel.tsx       # правила перехвата: статус, rules.json, импорт, песочница, захват
 │   │       ├── DebtorsPanel.tsx     # база должников: CRUD + импорт/экспорт JSON
 │   │       └── BarcodeGenerator.tsx # превью QR-этикетки + печать (HTTP / browser)
 │   ├── utils/
@@ -1838,6 +1839,28 @@ npx esbuild /tmp/test.ts --bundle --platform=node --format=cjs \
 - Чтобы обновить правило в Ozon: отредактировать `docs/rules.json` →
   закоммитить в `main` → Pages задеплоит → расширение подхватит при
   следующем запросе (TTL 30 мин или перезагрузка вкладки).
+
+**Панель «Правила перехвата Ozon» в popup** (`RulesPanel.tsx`):
+
+- статус активного конфига: источник (`встроенные` / `rules.json (сеть)` /
+  `локальный импорт`), число правил, дата `updatedAt`, время обновления,
+  ошибка загрузки, если была;
+- поле «URL rules.json» (пишется в `chrome.storage.local.rulesUrl`, пусто —
+  `DEFAULT_RULES_URL`) и кнопка «Проверить» (принудительный `rulesRefresh`);
+- импорт JSON правил файлом/вставкой → валидируется `normalizeRulesConfig`
+  и сохраняется как `source:"local"` (авто-обновление его не перетирает,
+  пока не нажать «Проверить»); «Сбросить к встроенным» возвращает
+  `DEFAULT_RULES`;
+- песочница: URL ответа + JSON → показывает, подходит ли URL и что
+  распознано (`parsePlacement`), без реальной печати;
+- **захват нераспознанных ответов** (`rulesCapture`): при включённом
+  чекбоксе `pageHook` складывает последние 20 ответов `/api2/` и `/p-api/`,
+  которые не подошли ни под одно правило и не относятся к служебным
+  контурам (сессии/выдачи/магазины/Entity/Find), в
+  `chrome.storage.local.rulesCaptured` (`[{url, at, json}]`, JSON до 60 КБ,
+  дедуп по url+json). В панели — счётчик, список URL и кнопки «Скачать
+  JSON» / «Очистить». Присланный файл → добавляем правило в
+  `docs/rules.json`.
 
 **Если Ozon просто переименовал путь** — меняется одна строка
 `match.urlContains` в `DEFAULT_RULES` (или `receiveUrl` в настройках).

@@ -73,6 +73,9 @@ export function refreshRules(force = false): Promise<StoredRulesConfig> {
 async function doRefresh(force: boolean): Promise<StoredRulesConfig> {
   const current = await getRulesState();
   const now = Date.now();
+  // Локально импортированные правила не перетираем авто-обновлением
+  // (только явной кнопкой «Проверить обновления» / force=true).
+  if (!force && current.source === "local") return current;
   if (!force && current.fetchedAt && now - current.fetchedAt < RULES_TTL_MS) {
     return current;
   }

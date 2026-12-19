@@ -3,6 +3,7 @@ import { useEffect } from "preact/hooks";
 import StatusPrinting from "./statusPrinting";
 import PrintSettingsPanel from "./PrintSettingsPanel";
 import AutoPrintPanel from "./AutoPrintPanel";
+import RulesPanel from "./RulesPanel";
 import BarcodeGenerator from "./BarcodeGenerator";
 import DebtorsPanel from "./DebtorsPanel";
 
@@ -20,6 +21,8 @@ function App() {
       <PrintSettingsPanel />
 
       <AutoPrintPanel />
+
+      <RulesPanel />
 
       <DebtorsPanel />
 

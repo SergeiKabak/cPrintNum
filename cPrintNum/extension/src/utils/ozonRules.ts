@@ -160,6 +160,10 @@ export const DEFAULT_RULES: OzonRulesConfig = {
 
 /** Ключи chrome.storage.local для рантайм-правил. */
 export const RULES_CONFIG_KEY = "rulesConfig";
+/** Включён ли захват нераспознанных ответов Ozon (bool). */
+export const RULES_CAPTURE_KEY = "rulesCapture";
+/** Последние захваченные ответы [{url, at, json}] (до 20 шт.). */
+export const RULES_CAPTURED_KEY = "rulesCaptured";
 /** Переопределение URL rules.json (если пусто — DEFAULT_RULES_URL). */
 export const RULES_URL_KEY = "rulesUrl";
 export const DEFAULT_RULES_URL =
@@ -167,7 +171,7 @@ export const DEFAULT_RULES_URL =
 /** Как часто перезапрашивать rules.json (мс). */
 export const RULES_TTL_MS = 30 * 60 * 1000;
 
-export type RulesSource = "builtin" | "remote";
+export type RulesSource = "builtin" | "remote" | "local";
 
 export type StoredRulesConfig = {
   config: OzonRulesConfig;
