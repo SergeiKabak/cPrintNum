@@ -166,8 +166,7 @@ export const RULES_CAPTURE_KEY = "rulesCapture";
 export const RULES_CAPTURED_KEY = "rulesCaptured";
 /** Переопределение URL rules.json (если пусто — DEFAULT_RULES_URL). */
 export const RULES_URL_KEY = "rulesUrl";
-export const DEFAULT_RULES_URL =
-  "https://sergeikabak.github.io/cPrintNum/rules.json";
+export const DEFAULT_RULES_URL = "https://sergeikabak.github.io/cPrintNum/rules.json";
 /** Как часто перезапрашивать rules.json (мс). */
 export const RULES_TTL_MS = 30 * 60 * 1000;
 
@@ -276,7 +275,9 @@ function normalizeRule(value: unknown): OzonRule | null {
     : [];
 
   const dedupe =
-    r.dedupe === "none" || r.dedupe === "consecutive" ? (r.dedupe as "none" | "consecutive") : undefined;
+    r.dedupe === "none" || r.dedupe === "consecutive"
+      ? (r.dedupe as "none" | "consecutive")
+      : undefined;
 
   return {
     id,
@@ -584,10 +585,7 @@ function extractQr(data: unknown, qr?: RuleQr): string | null {
 }
 
 /** Совпадает ли URL хотя бы с одним включённым правилом (быстрый префильтр). */
-export function matchesAnyRule(
-  url: string,
-  rules: OzonRule[] = DEFAULT_RULES.rules,
-): boolean {
+export function matchesAnyRule(url: string, rules: OzonRule[] = DEFAULT_RULES.rules): boolean {
   return rules.some((rule) => matchesRuleUrl(rule, url));
 }
 

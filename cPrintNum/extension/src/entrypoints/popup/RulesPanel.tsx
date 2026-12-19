@@ -11,7 +11,15 @@
 declare const chrome: any;
 
 import { useEffect, useState } from "preact/hooks";
-import { CircleAlert, CircleCheck, FileJson, Play, RefreshCw, RotateCcw, Settings2 } from "lucide-preact";
+import {
+  CircleAlert,
+  CircleCheck,
+  FileJson,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Settings2,
+} from "lucide-preact";
 import {
   DEFAULT_RULES,
   DEFAULT_RULES_URL,
@@ -23,7 +31,11 @@ import {
   type StoredRulesConfig,
 } from "@/utils/ozonRules";
 import { useStorageValue } from "@/hooks/useStorageValue";
-import { isInterestingUrl, parsePlacement, type ReceiveExtractionConfig } from "@/utils/ozonPlacements";
+import {
+  isInterestingUrl,
+  parsePlacement,
+  type ReceiveExtractionConfig,
+} from "@/utils/ozonPlacements";
 import { AUTO_PRINT_KEY, normalizeAutoPrint } from "@/utils/autoPrintSettings";
 
 const SOURCE_LABEL: Record<string, string> = {
@@ -56,7 +68,8 @@ export default function RulesPanel() {
     load();
     const onChanged = (changes: any, area: string) => {
       if (area !== "local") return;
-      if (changes?.[RULES_CONFIG_KEY] || changes?.[RULES_URL_KEY] || changes?.[RULES_CAPTURED_KEY]) load();
+      if (changes?.[RULES_CONFIG_KEY] || changes?.[RULES_URL_KEY] || changes?.[RULES_CAPTURED_KEY])
+        load();
     };
     chrome.storage.onChanged.addListener(onChanged);
     return () => chrome.storage.onChanged.removeListener(onChanged);
@@ -172,8 +185,7 @@ export default function RulesPanel() {
               <CircleCheck class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
             )}
             <span>
-              Источник: <b>{SOURCE_LABEL[source] ?? source}</b> · правил:{" "}
-              <b>{rulesCount}</b>
+              Источник: <b>{SOURCE_LABEL[source] ?? source}</b> · правил: <b>{rulesCount}</b>
               {updatedAt ? ` · от ${updatedAt}` : ""}
             </span>
           </div>
@@ -338,7 +350,8 @@ export default function RulesPanel() {
             <div className="max-h-28 overflow-auto text-[10px] text-muted-foreground flex flex-col gap-0.5">
               {captured.slice(0, 20).map((c, i) => (
                 <div key={i} className="truncate" title={c.url}>
-                  {new Date(c.at).toLocaleTimeString()} · {c.url.replace("https://turbo-pvz.ozon.ru", "")}
+                  {new Date(c.at).toLocaleTimeString()} ·{" "}
+                  {c.url.replace("https://turbo-pvz.ozon.ru", "")}
                 </div>
               ))}
             </div>

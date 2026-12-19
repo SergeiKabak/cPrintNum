@@ -68,13 +68,7 @@ export default defineContentScript({
     /** Сообщает pageHook текущие настройки (у него нет доступа к chrome.storage). */
     const pushSettings = () => {
       chrome.storage.local.get(
-        [
-          SCAN_GUARD_KEY,
-          FOREIGN_GUARD_KEY,
-          AUTO_PRINT_KEY,
-          RULES_CONFIG_KEY,
-          RULES_CAPTURE_KEY,
-        ],
+        [SCAN_GUARD_KEY, FOREIGN_GUARD_KEY, AUTO_PRINT_KEY, RULES_CONFIG_KEY, RULES_CAPTURE_KEY],
         (stored: any) => {
           foreignGuard = stored?.[FOREIGN_GUARD_KEY] !== false;
           const auto = normalizeAutoPrint(stored?.[AUTO_PRINT_KEY]);
