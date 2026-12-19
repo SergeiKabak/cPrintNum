@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "engineMin": "2.4.2",
+  "updatedAt": "2026-12-19T00:00:00Z",
+  "rules": [
+    {
+      "id": "transfer-by-barcode",
+      "endpoint": "transferByBarcode",
+      "match": { "urlContains": "/MicroFFTransferApi/TransferByBarcodeArticle" },
+      "cell": { "paths": ["transferSuccess.cell"], "mode": "auto" },
+      "qr": {
+        "paths": [
+          "transferSuccess.barcode.label",
+          "transferSuccess.barcode.barcode",
+          "transferSuccess.barcode.scanit",
+          "transferSuccess.barcode.name",
+          "transferSuccess.label",
+          "barcode"
+        ],
+        "deepSearch": true
+      },
+      "dedupe": "none"
+    },
+    {
+      "id": "resolve",
+      "endpoint": "resolve",
+      "match": { "urlContains": "/p-api/inbound/Resolver/GetResolveEntity" },
+      "cell": { "paths": ["article.address"], "mode": "cellOnly" },
+      "qr": { "paths": ["article.label", "article.barcode"], "deepSearch": false },
+      "dedupe": "consecutive"
+    },
+    {
+      "id": "return-full-info",
+      "endpoint": "entityFullInfo",
+      "match": { "urlContains": "/api2/article-tracking/Entity/full-info" },
+      "cell": { "paths": ["article.address"], "mode": "shelfOnly" },
+      "qr": {
+        "paths": ["article.label", "article.barcode", "article.name"],
+        "deepSearch": true
+      },
+      "dedupe": "none"
+    },
+    {
+      "id": "transfer-packing",
+      "endpoint": "transferPacking",
+      "match": { "urlContains": "/MicroFFTransferApi/TransferPackingArticle" },
+      "cell": { "paths": ["success.cell"], "mode": "auto" },
+      "qr": {
+        "paths": [
+          "success.barcode.label",
+          "success.barcode.barcode",
+          "success.barcode.scanit",
+          "success.barcode.name",
+          "success.label",
+          "success.barcode"
+        ],
+        "deepSearch": true
+      },
+      "dedupe": "none"
+    }
+  ]
+}

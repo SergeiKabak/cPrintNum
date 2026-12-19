@@ -31,6 +31,9 @@ export default defineConfig({
       // Нужно для chrome.scripting.executeScript({ world: "MAIN" })
       // и инъекции pageHook на страницы Ozon.
       "https://turbo-pvz.ozon.ru/*",
+      // Рантайм-правила перехвата (rules.json на GitHub Pages):
+      // обновляются без пересборки расширения.
+      "https://sergeikabak.github.io/*",
     ],
   },
 

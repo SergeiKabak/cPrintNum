@@ -14,6 +14,11 @@
 declare const chrome: any;
 
 import { AUTO_PRINT_KEY, normalizeAutoPrint } from "@/utils/autoPrintSettings";
+import {
+  DEFAULT_RULES,
+  RULES_CONFIG_KEY,
+  normalizeRulesConfig,
+} from "@/utils/ozonRules";
 import { readDebtors, type Debtor } from "@/utils/debtors";
 import { applyGiveoutGuard } from "@/utils/giveoutGuard";
 import { codeMatches } from "@/utils/ozonSessions";
@@ -61,10 +66,12 @@ export default defineContentScript({
     /** Сообщает pageHook текущие настройки (у него нет доступа к chrome.storage). */
     const pushSettings = () => {
       chrome.storage.local.get(
-        [SCAN_GUARD_KEY, FOREIGN_GUARD_KEY, AUTO_PRINT_KEY],
+        [SCAN_GUARD_KEY, FOREIGN_GUARD_KEY, AUTO_PRINT_KEY, RULES_CONFIG_KEY],
         (stored: any) => {
           foreignGuard = stored?.[FOREIGN_GUARD_KEY] !== false;
           const auto = normalizeAutoPrint(stored?.[AUTO_PRINT_KEY]);
+          const rulesConfig =
+            normalizeRulesConfig(stored?.[RULES_CONFIG_KEY]?.config) ?? DEFAULT_RULES;
           window.postMessage(
             {
               source: "PrintNum",
@@ -75,6 +82,7 @@ export default defineContentScript({
                 receiveUrl: auto.receiveUrl,
                 receiveAddressPath: auto.receiveAddressPath,
                 receiveQrPath: auto.receiveQrPath,
+                rules: rulesConfig.rules,
               },
             },
             location.origin,
@@ -83,16 +91,35 @@ export default defineContentScript({
       );
     };
 
+    // Попросить background обновить правила (если кэш устарел — сходит в сеть).
+    // Хранилище изменится → onStorageChanged → pushSettings → pageHook.
+    const requestRulesRefresh = () => {
+      try {
+        if (!chrome?.runtime?.id) return;
+        chrome.runtime.sendMessage({ action: "rulesRefresh" }, () => {
+          void chrome.runtime.lastError;
+        });
+      } catch {
+        // контекст расширения невалиден
+      }
+    };
+
     chrome.storage.local.get([BLOCK_KEY], (stored: any) => {
       if (typeof stored?.[BLOCK_KEY] === "boolean") blockGiveout = stored[BLOCK_KEY];
       else blockGiveout = true;
       pushSettings();
+      requestRulesRefresh();
     });
 
     const onStorageChanged = (changes: any, area: string) => {
       if (area !== "local") return;
       if (changes?.debtors) loadDebtors();
-      if (changes?.[SCAN_GUARD_KEY] || changes?.[FOREIGN_GUARD_KEY] || changes?.[AUTO_PRINT_KEY]) {
+      if (
+        changes?.[SCAN_GUARD_KEY] ||
+        changes?.[FOREIGN_GUARD_KEY] ||
+        changes?.[AUTO_PRINT_KEY] ||
+        changes?.[RULES_CONFIG_KEY]
+      ) {
         pushSettings();
       }
       if (changes?.[BLOCK_KEY] && typeof changes[BLOCK_KEY].newValue === "boolean") {

@@ -157,7 +157,9 @@ extension/
 │   │   ├── api.ts               # HTTP-клиент сервера + тип PrintSettings
 │   │   ├── autoPrint.ts         # обработка события печати в background
 │   │   ├── autoPrintSettings.ts # ключи storage, дефолты, нормализация, типы
-│   │   ├── ozonPlacements.ts    # парсинг ответов Ozon → Placement (+ findBarcode для QR)
+│   │   ├── ozonRules.ts         # декларативные правила перехвата (DEFAULT_RULES + evaluateRules)
+│   │   ├── rulesStore.ts        # загрузка rules.json, кэш/TTL, валидация (background)
+│   │   ├── ozonPlacements.ts    # обёртка: normalizePlacement, parsePlacement, isInterestingUrl
 │   │   ├── ozonSessions.ts      # разбор /giveout/Sessions → пары clientId ↔ отправление
 │   │   ├── debtors.ts           # локальная база должников (chrome.storage)
 │   │   ├── toast.ts             # плашка в правом верхнем углу
@@ -904,8 +906,8 @@ cat /tmp/label.tspl   # должно быть: SIZE 43 mm, 25 mm / GAP 3 mm, 0 m
 - `manifest.permissions`: `storage`, `scripting` (только то, что реально
   используется; `nativeMessaging` удалён — см. §4.13).
 - `host_permissions`: `http://localhost/*`, `http://127.0.0.1/*`,
-  `https://turbo-pvz.ozon.ru/*` (последнее — для `scripting.executeScript`
-  в MAIN-мир).
+  `https://turbo-pvz.ozon.ru/*` (для `scripting.executeScript` в MAIN-мир),
+  `https://sergeikabak.github.io/*` (загрузка `rules.json` с GitHub Pages).
 - `srcDir: src`, `outDir: output` → `output/chrome-mv3`.
 - `vite`: JSX automatic + `preact`, `target: es2022`,
   `modulePreload.polyfill: false` (CSP MV3 запрещает inline-скрипты),
@@ -1057,6 +1059,7 @@ JSON-пути к номеру/QR настраиваются в popup («Приё
 | `/p-api/inbound/Receive/ReceiveByScanV2` (приёмка по скану; URL/пути настраиваются) | `article.articles[*].article.position.address` | `article.articles[*].article.label` (fallback `barcode` / Entity/Find) |
 | `/p-api/wms-selector/MicroFFTransferApi/TransferByBarcodeArticle` | `transferSuccess.cell` (ячейка `382` **или** полка `Полка 88`) | `transferSuccess.barcode` (`scanit`/`name`) |
 | `/p-api/wms-selector/MicroFFTransferApi/TransferPackingArticle` | `success.cell` | `success.barcode` |
+| `/api2/article-tracking/Entity/full-info` (возвраты) | `article.address` вида `Возврат-27` → полка `-27` | `article.name` (номер отправления) |
 
 Основной источник — **`/p-api/inbound/Resolver/GetResolveEntity`**: в его
 ответе есть и адрес ячейки (`article.address`), и код товара
@@ -1143,8 +1146,9 @@ QR = `0121553149-0095-1`; если `label` отсутствует, а `barcode` 
   только 2xx, `responseURL`), `window.fetch` (клон ответа, `json()`).
 - Вместе с URL запоминается **тело запроса** (`WeakMap`): из него берётся
   штрихкод товара, если в ответе его нет.
-- Фильтр URL — `isInterestingUrl()` по трём подстрокам; парсинг —
-  `parsePlacement()`. Ошибки разбора глушатся, чтобы не ломать страницу.
+- Фильтр URL — `isInterestingUrl()` по правилам `DEFAULT_RULES` (`ozonRules.ts`);
+  парсинг — `parsePlacement()` → `evaluateRules()`. Ошибки разбора глушатся,
+  чтобы не ломать страницу.
 - Dev: `window.PrintNumHook = {emit, parsePlacement, isInterestingUrl}`,
   лог `[PrintNum:hook] перехват установлен`.
 
@@ -1155,6 +1159,18 @@ QR = `0121553149-0095-1`; если `label` отсутствует, а `barcode` 
 | `…/MicroFFTransferApi/TransferByBarcodeArticle` | `transferSuccess.cell` | полка `-88` |
 | `…/MicroFFTransferApi/TransferPackingArticle` | `success.cell` | полка `-57` (переупаковка) |
 | `/p-api/inbound/Resolver/GetResolveEntity` | `article.address` | ячейка `1`, а QR — из `article.barcode` / `article.label` (`ii…` или номер отправления) |
+| `/api2/article-tracking/Entity/full-info` | `article.address` (только возвраты: `Возврат-27` → `-27`) | `article.name` (номер отправления) |
+
+**Возвраты (`Entity/Find` → `Entity/full-info`).** При работе с возвратами
+Ozon сначала находит `entityId` запросом `POST /p-api/article-tracking/Entity/Find`
+(`{"entity":{"id":"302334777851000","name":"0126029219-0319-5",…}}`),
+а затем запрашивает
+`GET /api2/article-tracking/Entity/full-info?entityId=…&entitySubType=ArticlePosting&entityType=Article`.
+В ответе `article.address` = `"Возврат-27"`, `article.name` = номер
+отправления, `article.statusGroup` = `"Return"`. `pageHook` перехватывает
+`full-info` и печатает полку `-27` (QR — из `article.name` / `article.label`).
+Обычные ячейки из `full-info` не печатаются: их уже отдают резолвер и
+приёмка, чтобы не было дублей.
 
 Дополнительно из **того же** ответа извлекается штрихкод товара
 (`findBarcode`): обход JSON в глубину (≤6, ≤400 узлов) и первое совпадение
@@ -1554,7 +1570,7 @@ URL-подстрока и JSON-пути (`receiveUrl`, `receiveAddressPath`, `re
 | Транспорт | HTTP/1.1, без keep-alive | `fetch` из popup и service worker |
 | Адрес | `INADDR_LOOPBACK` (`127.0.0.1`) | `http://127.0.0.1:${PORT}` |
 | Порт | `DEFAULT_PORT 5000` (константа в C) | `VITE_PRINTNUM_PORT` (build-time), дефолт `5000` |
-| Разрешения браузера | — | `host_permissions`: `http://localhost/*`, `http://127.0.0.1/*` |
+| Разрешения браузера | — | `host_permissions`: `http://localhost/*`, `http://127.0.0.1/*`, `https://sergeikabak.github.io/*` |
 | CORS | `Access-Control-Allow-Origin: *` + методы/заголовки | не требуется для host_permissions, но не мешает |
 | Авторизация | отсутствует | отсутствует |
 
@@ -1699,13 +1715,136 @@ python3 -c "import json;m=json.load(open('output/chrome-mv3/manifest.json'));pri
 | Новый эндпоинт | `handle_request()` в C (+ `read_request`, если нужны поля) | обновить §3.7 и `api.ts`; прогнать `wine-ctl.sh test` |
 | Новая настройка печати | `Config` + `cfg_defaults` + `cfg_load`/`cfg_apply_json` + `cfg_to_json` | UI в `PrintSettingsPanel`, тип `PrintSettings`, дефолт в `config.json`/`dist` |
 | Новая возможность API | `cfg_to_api_json()` → `features` | проверка в `autoPrint.ts`/панелях |
-| Новый перехват Ozon | `ozonPlacements.ts` (`OZON_ENDPOINTS`, `parsePlacement`) | `isInterestingUrl` покрывает URL; тест через `PrintNumHook.emit` |
+| Новый перехват Ozon | `ozonRules.ts` (`DEFAULT_RULES`; правило = URL + JSON-пути) | `isInterestingUrl` берёт URL из правил; тест через `PrintNumHook.emit` / `evaluateRules` |
 | Новый DOM-селектор | `utils/constants.ts` (`SELECTORS`) | проверить на `example.html` (дамп Ozon) |
 | Новая панель popup | `entrypoints/popup/*` + импорт в `App.tsx` | стили Tailwind, тёмная тема |
 | Включить QR/автоскрипты/скрытие | `wxt.config.ts` `INCLUDED_ENTRYPOINTS` (+ панель в `App.tsx`) | перезагрузить вкладки Ozon |
 | Поменять геометрию QR-этикетки | `draw_qr_label_core` (C) **и** `qrLabel.ts` (preview) | держать константы синхронными (0.5/0.125/4/6 мм, 88 px) |
 | Поменять формат номера ячейки | `is_printable`-блок в `handle_request` (там же лимит 4 цифры) + `prepare_label_data` | клиент: `CELL_CODE_RE`, `normalizePlacement` |
 | Вернуть native messaging | `wWinMain` (`--native-host`) + клиентский модуль + `permissions` (см. §4.13) | host-манифест, реестр/каталог хостов |
+
+### 7.1. Как поправить/добавить URL Ozon (эндпоинт)
+
+Ozon меняет пути и структуры ответов. Ниже — где всё лежит и как
+добавить/починить перехват за 10 минут.
+
+**Где лежат правила и URL:**
+
+| Файл | Что там |
+|---|---|
+| `extension/src/utils/ozonRules.ts` | **`DEFAULT_RULES`** — встроенные правила (URL + JSON-пути + transforms); `evaluateRules(url, data, rules)`; `normalizeRulesConfig()` — валидация `/rules.json`; helpers `shelfToCode`, `extractJsonPath`, `findBarcode`, `pickQrCode`, `cellOrShelf`; ключи `RULES_CONFIG_KEY`/`RULES_URL_KEY` |
+| `extension/src/utils/rulesStore.ts` | загрузка `rules.json` (TTL 30 мин, ETag, таймаут 5 с), хранение последнего хорошего конфига в `chrome.storage.local.rulesConfig`, fallback на `DEFAULT_RULES` |
+| `docs/rules.json` (в корне репозитория) | публикуемый конфиг для `DEFAULT_RULES_URL = https://sergeikabak.github.io/cPrintNum/rules.json` |
+| `extension/src/utils/ozonPlacements.ts` | `parsePlacement()` (динамическое правило приёмки + `evaluateRules`), `normalizePlacement()`, `isInterestingUrl()`, `DEFAULT_RECEIVE_EXTRACTION`, справочник `OZON_ENDPOINTS` |
+| `extension/src/entrypoints/pageHook.unlisted.ts` | `ENTITY_FIND`, `ENTITY_FULL_INFO`, `STORES_CURRENT`, `STORES_SELECT`; `shouldHandle()`; вызов `parsePlacement()` |
+| `extension/src/utils/ozonSessions.ts` | `SESSIONS_ENDPOINT`, `POSTINGS_ENDPOINT`, `SEARCH_ENDPOINT` (должники/выдача) |
+| `extension/src/utils/autoPrintSettings.ts` | `receiveUrl` / `receiveAddressPath` / `receiveQrPath` в настройках (меняются из popup без сборки) |
+
+Текущие перехватываемые URL (в `DEFAULT_RULES`, для сверки):
+
+| URL-подстрока | `id` правила | Что берём |
+|---|---|---|
+| `/MicroFFTransferApi/TransferByBarcodeArticle` | `transfer-by-barcode` | `transferSuccess.cell` → ячейка/полка, QR из `transferSuccess.barcode.*` |
+| `/MicroFFTransferApi/TransferPackingArticle` | `transfer-packing` | `success.cell`, QR из `success.barcode.*` |
+| `/p-api/inbound/Receive/ReceiveByScanV2` | динамическое `receive-by-scan` из `receiveUrl` (popup) | `article.articles[*].article.position.address` + `.label` |
+| `/p-api/inbound/Resolver/GetResolveEntity` | `resolve` | `article.address` + `article.label`/`barcode` |
+| `/api2/article-tracking/Entity/full-info` | `return-full-info` | возвраты: `article.address` (`Возврат-27` → `-27`), QR из `article.name` |
+| `/p-api/article-tracking/Entity/Find` | `pageHook`: `ENTITY_FIND` | используется стражем `foreignGuard` (id → full-info), не печатает |
+| `/api2/stores/current`, `/api2/stores/select-v2` | `pageHook`: `STORES_CURRENT/SELECT` | название ПВЗ и Bearer-токен для `foreignGuard` |
+
+**Шаг 1. Найти URL и ответ.** В Chrome → DevTools → Network → Fetch/XHR,
+повторить действие в Ozon (скан/открытие карточки). Скопировать:
+- URL эндпоинта (путь без хоста и query — например `/api2/article-tracking/Entity/full-info`);
+- тело запроса (метод, JSON) — важно для `POST`;
+- фрагмент JSON-ответа, где лежат номер ячейки/полки и ШК/QR.
+
+**Шаг 2. Добавить правило в `DEFAULT_RULES`** (`ozonRules.ts`):
+
+```ts
+{
+  id: "my-endpoint",
+  endpoint: "myEndpoint",
+  match: { urlContains: "/api2/…/NewEndpoint" }, // или urlRegex
+  cell: { paths: ["article.address"], mode: "auto" }, // auto | shelfOnly | cellOnly
+  qr: { paths: ["article.label", "article.barcode"], deepSearch: true },
+  dedupe: "none",
+  // необязательно: filter: [{ path: "article.statusGroup", equals: "Return" }],
+  // transform: [{ regex: "^Возврат-(\\d{1,4})$", replace: "-$1" }]
+}
+```
+
+Больше **не нужно** править `isInterestingUrl()` / `parsePlacement()`:
+URL попадает в префильтр и в разбор автоматически из `match`.
+Подстрока должна быть уникальной и стабильной (без `entityId`, query и
+хэшей сборки).
+
+**Шаг 3. Если эндпоинт нужен для должников/выдачи** — добавить в
+`shouldHandle()` (`pageHook.unlisted.ts`), это отдельный контур, не печать.
+
+Правила разбора:
+- `text` должен проходить валидацию сервера: **только цифры/дефис/пробел,
+  1–4 цифры в части** (`163-1`, `-88`). Кириллицу и слова сервер не примет —
+  поэтому `Возврат-27` → `shelfToCode` → `-27` (режим `shelfOnly`).
+- Полка = ведущий дефис (`-27`), `kind: "shelf"`; ячейка — `163-1`,
+  `kind: "cell"`.
+- `mode: "auto"` — полка или ячейка; `"shelfOnly"` — только полка;
+  `"cellOnly"` — только ячейка (как резолвер).
+- QR проверяется `QR_PAYLOAD_RE` (печатный ASCII 32..126, ≤ 64);
+  `deepSearch: true` добавляет fallback `findBarcode` (`ii…`).
+- Если печать должна быть только для подмножества (как возвраты
+  `Возврат-N`) — `mode: "shelfOnly"` или `filter`.
+- Пути к значениям — как в `extractJsonPath` (`a.b`, `a.b[*].c`, `a.b[0].c`).
+
+**Шаг 4. Проверить.**
+
+```bash
+cd extension
+npm run compile && npm run build
+```
+
+В браузере: перезагрузить расширение (`chrome://extensions`) и **F5 на
+вкладке Ozon** (иначе останется старый `pageHook`). Проверить консоль
+вкладки: `[PrintNum:hook]`, `[PrintNum:auto]`, `[PrintNum:foreign]`.
+Без сканера можно вызвать из консоли MAIN-world:
+`PrintNumScan.pick("ii…")` (вкладка должна быть в фокусе поля скана) или в
+dev-сборке `PrintNumHook.emit({text:"163-1",kind:"cell",…})`.
+Быстрая проверка парсера без браузера — esbuild-бандл с вашим JSON:
+
+```bash
+npx esbuild /tmp/test.ts --bundle --platform=node --format=cjs \
+  --alias:@=./src --outfile=/tmp/test.cjs && node /tmp/test.cjs
+# внутри: parsePlacement(url, sampleJson, "xhr")
+```
+
+**Шаг 5. Обновить документацию** — таблицы в §4.8 «Перехватываемые
+ответы», «Откуда берётся QR товара», и при необходимости рецепты в §7.
+
+**Обновление правил без пересборки расширения (rules.json).**
+
+- Источник по умолчанию: `https://sergeikabak.github.io/cPrintNum/rules.json`
+  (файл `docs/rules.json`, публикуется workflow `Pages` при push в `main`).
+- Свой URL можно задать в `chrome.storage.local.rulesUrl` (строка) — без
+  пересборки, если домен есть в `host_permissions` (сейчас это только
+  `sergeikabak.github.io`; для другого домена нужен релиз с правкой
+  `wxt.config.ts`).
+- Background (`rulesStore.ts`) раз в 30 мин (или при первом запуске)
+  запрашивает JSON, валидирует `normalizeRulesConfig` и кладёт в
+  `chrome.storage.local.rulesConfig`. Битый JSON/HTTP-ошибка → остаётся
+  предыдущий конфиг (поле `error` в `rulesConfig`), а если его нет —
+  встроенные `DEFAULT_RULES`.
+- `debtorWatch` при старте/изменении storage пушит `rules` в `pageHook`
+  сообщением `SETTINGS`; `pageHook` вызывает `isInterestingUrl` /
+  `parsePlacement` с активными правилами.
+- Чтобы обновить правило в Ozon: отредактировать `docs/rules.json` →
+  закоммитить в `main` → Pages задеплоит → расширение подхватит при
+  следующем запросе (TTL 30 мин или перезагрузка вкладки).
+
+**Если Ozon просто переименовал путь** — меняется одна строка
+`match.urlContains` в `DEFAULT_RULES` (или `receiveUrl` в настройках).
+Если поменялась структура JSON — правится `cell.paths` / `qr.paths` в
+правиле; код движка трогать не нужно. Следующий этап — вынести
+`DEFAULT_RULES` в загружаемый `rules.json` (GitHub Pages / файл в popup),
+чтобы вообще не пересобирать расширение.
 
 ---
 

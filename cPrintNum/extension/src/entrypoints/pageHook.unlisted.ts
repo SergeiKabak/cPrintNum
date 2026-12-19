@@ -26,6 +26,7 @@ import {
   type Placement,
   type ReceiveExtractionConfig,
 } from "@/utils/ozonPlacements";
+import { DEFAULT_RULES, normalizeRulesConfig, type OzonRule } from "@/utils/ozonRules";
 import {
   POSTINGS_ENDPOINT,
   SEARCH_ENDPOINT,
@@ -273,6 +274,8 @@ export default defineUnlistedScript({
 
     /** Настраиваемые URL приёмки и JSON-пути к номеру/QR (см. popup). */
     const receiveConfig: ReceiveExtractionConfig = { ...DEFAULT_RECEIVE_EXTRACTION };
+    /** Активные правила разбора (встроенные или из rules.json). */
+    let activeRules: OzonRule[] = DEFAULT_RULES.rules;
     const isReceiveUrl = (url: string) =>
       !!receiveConfig.receiveUrl && url.includes(receiveConfig.receiveUrl);
     const STORES_CURRENT = "/api2/stores/current";
@@ -529,7 +532,7 @@ export default defineUnlistedScript({
      * ещё `Sessions` и `Postings` — иначе fetch/XHR-обёртки их отбрасывали.
      */
     const shouldHandle = (url: string) =>
-      isInterestingUrl(url, receiveConfig) ||
+      isInterestingUrl(url, receiveConfig, activeRules) ||
       url.includes(SESSIONS_ENDPOINT) ||
       url.includes(POSTINGS_ENDPOINT) ||
       url.includes(SEARCH_ENDPOINT) ||
@@ -599,12 +602,12 @@ export default defineUnlistedScript({
 
       if (url.includes(SESSIONS_ENDPOINT) || isGiveoutUrl(url)) {
         postSessions(data, rawText);
-        if (!isInterestingUrl(url, receiveConfig)) return;
+        if (!isInterestingUrl(url, receiveConfig, activeRules)) return;
       }
 
-      if (!isInterestingUrl(url, receiveConfig)) return;
+      if (!isInterestingUrl(url, receiveConfig, activeRules)) return;
 
-      const placement = parsePlacement(url, data, "xhr", receiveConfig);
+      const placement = parsePlacement(url, data, "xhr", receiveConfig, activeRules);
       if (!placement) return;
 
       // Приёмка: QR сначала из самого ответа (ReceiveByScanV2 отдаёт label),
@@ -647,6 +650,15 @@ export default defineUnlistedScript({
       }
       if (typeof p?.receiveQrPath === "string") {
         receiveConfig.receiveQrPath = p.receiveQrPath.trim().slice(0, 256);
+      }
+      if (Array.isArray(p?.rules)) {
+        const cfg = normalizeRulesConfig({ schema: 1, rules: p.rules });
+        if (cfg) {
+          activeRules = cfg.rules;
+          if (import.meta.env.DEV) {
+            console.info(`[PrintNum:hook] правил перехвата: ${activeRules.length}`);
+          }
+        }
       }
     });
 

@@ -2,6 +2,7 @@ declare const chrome: any;
 
 import { AUTO_PRINT_KEY, DEFAULT_AUTO_PRINT } from "@/utils/autoPrintSettings";
 import { handleAutoPrint } from "@/utils/autoPrint";
+import { refreshRules } from "@/utils/rulesStore";
 
 export default defineBackground({
   async main() {
@@ -15,18 +16,27 @@ export default defineBackground({
     chrome.runtime.onInstalled.addListener(async ({ reason }: any) => {
       try {
         const stored = await chrome.storage.local.get(AUTO_PRINT_KEY);
-        if (stored?.[AUTO_PRINT_KEY]) return;
-
-        await chrome.storage.local.set({
-          [AUTO_PRINT_KEY]: {
-            ...DEFAULT_AUTO_PRINT,
-            mode: reason === "install" ? "xhr" : "dom",
-          },
-        });
+        if (!stored?.[AUTO_PRINT_KEY]) {
+          await chrome.storage.local.set({
+            [AUTO_PRINT_KEY]: {
+              ...DEFAULT_AUTO_PRINT,
+              mode: reason === "install" ? "xhr" : "dom",
+            },
+          });
+        }
       } catch (err) {
         console.error(`PrintNum: autoPrint init: ${err}`);
       }
+      // Правила перехвата: подтянуть с GitHub Pages (если есть сеть).
+      void refreshRules(true);
     });
+
+    // При старте браузера — обновить правила, если кэш устарел.
+    if (chrome.runtime.onStartup) {
+      chrome.runtime.onStartup.addListener(() => {
+        void refreshRules(false);
+      });
+    }
 
     // ========================================================
     // Автопечать: очередь и сообщения от content scripts.
@@ -68,6 +78,20 @@ export default defineBackground({
         );
 
         // Ответ асинхронный — ждём результата executeScript.
+        return true;
+      }
+
+      if (message?.action === "rulesRefresh") {
+        refreshRules(false)
+          .then((state) =>
+            sendResponse?.({
+              ok: true,
+              source: state.source,
+              rules: state.config.rules.length,
+              ...(state.error ? { error: state.error } : {}),
+            }),
+          )
+          .catch((err) => sendResponse?.({ ok: false, error: String(err) }));
         return true;
       }
 
