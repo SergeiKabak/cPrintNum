@@ -18,7 +18,7 @@ void tspl_options_default(TsplOptions *opt)
     }
     opt->width_mm = 58;
     opt->height_mm = 40;
-    opt->gap_mm = 2;
+    opt->gap_mm = 3;
     opt->gap_offset_mm = 0;
     opt->direction = 1;
     opt->copies = 1;

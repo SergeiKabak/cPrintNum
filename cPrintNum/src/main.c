@@ -475,7 +475,7 @@ static void cfg_defaults(Config *c) {
     c->qr_with_number = 1;
     c->qr_module_px = 3;
     str_copy(c->printer_mode, sizeof(c->printer_mode), "gdi");
-    c->label_gap_mm_x10 = 20; /* 2 mm default for TSPL GAP */
+    c->label_gap_mm_x10 = 30; /* 3 mm default for TSPL GAP */
     c->raw_x_offset_mm_x10 = 0;
     str_copy(c->raw_transport, sizeof(c->raw_transport), "spooler");
     c->raw_host[0] = 0;
@@ -1395,7 +1395,7 @@ static int make_tspl_options(const Config *c, const LabelInfo *info,
     if (c->label_gap_mm_x10 > 0) {
         opt->gap_mm = (int)((c->label_gap_mm_x10 + 5) / 10);
     } else {
-        opt->gap_mm = 2;
+        opt->gap_mm = 3;
     }
     opt->direction = 1;
     opt->copies = 1;

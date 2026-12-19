@@ -143,7 +143,7 @@ capture-фазе, держит баннер, перепроверяет DOM на
 - [x] тесты `tests/test_core.c`, `tests/test_transport_stub.c`,
       `tests/smoke_tspl.sh`; CI-job'ы `tspl-linux` и `tspl-macos`;
 - [x] документация: раздел §3.16 в `README.md`;
-- [ ] физическая проверка печати на IP-802BT (полярность/геометрия TSPL);
+- [x] физическая проверка печати на IP-802BT через macOS CUPS (TSPL, USB-C): GAP 3 мм, SIZE 43×25 мм, `/print-number` и `/print-barcode` возвращают `OK`
 - [ ] реальная автозагрузка/служба вместо заглушек `/service/*`;
 - [ ] поднять версию в `extension/package.json` только к релизу 2.5.0.
 
@@ -184,7 +184,7 @@ capture-фазе, держит баннер, перепроверяет DOM на
 |---|---|
 | Связь с прежним репозиторием (`kirill18734/PrintNum`) | **решено не поддерживать**: проект живёт в `SergeiKabak/cPrintNum` отдельно, старые ветки и remote `upstream` удалены |
 | Переезд на домен/сайт с инструкцией | GitHub Pages пока хватает |
-| Порт службы под macOS/Linux | **в работе в 2.5.0** (`feat/tspl-crossplatform`): TSPL-движок в `src/`, транспорт Windows/macOS, Linux — сборка/тесты с заглушкой; физическая проверка на IP-802BT не проводилась |
+| Порт службы под macOS/Linux | **в работе в 2.5.0** (`feat/tspl-crossplatform`): TSPL-движок в `src/`, транспорт Windows/macOS, Linux — сборка/тесты с заглушкой; физическая проверка на IP-802BT проведена через macOS CUPS (USB-C) |
 | Firefox-порт | нужен прокси вместо `world: "MAIN"`, аудитория ПВЗ — 0 |
 | Мультипринтер (разные принтеры на ячейки/QR) | запросов не было; усложняет C-службу |
 | Автообновление расширения | вне магазинов Chrome не обновляет unpacked; реально только через магазин |
@@ -235,7 +235,7 @@ Ozon** (иначе работает старый `pageHook`).
 
 | Версия | Что вошло |
 |---|---|
-| **2.5.0** (в работе) | Ветка `feat/tspl-crossplatform`: кроссплатформенный TSPL-движок в `cPrintNum/src/` (`main.c`, `qr.c`, `canvas.c`, `tspl.c`, `transport_win.c`, `transport_mac.c`); TSPL-команды `SIZE`/`GAP`/`DIRECTION`/`CLS`/`BITMAP`/`PRINT` (0 = чёрный), PBM-предпросмотр, CLI `--tspl-dump`/`--pbm`/`--list-printers`; API и `features` с `tspl-raw` сохранены; `build_win.sh`/`build_mac.sh`; тесты `tests/` и CI-job'ы `tspl-linux`/`tspl-macos`; служба/автозагрузка — заглушки, физическая проверка на IP-802BT ещё не проводилась; версия в `package.json` пока 2.4.2 |
+| **2.5.0** (в работе) | Ветка `feat/tspl-crossplatform`: кроссплатформенный TSPL-движок в `cPrintNum/src/` (`main.c`, `qr.c`, `canvas.c`, `tspl.c`, `transport_win.c`, `transport_mac.c`); TSPL-команды `SIZE`/`GAP`/`DIRECTION`/`CLS`/`BITMAP`/`PRINT` (0 = чёрный), PBM-предпросмотр, CLI `--tspl-dump`/`--pbm`/`--list-printers`; API и `features` с `tspl-raw` сохранены; `build_win.sh`/`build_mac.sh`; тесты `tests/` и CI-job'ы `tspl-linux`/`tspl-macos`; служба/автозагрузка — заглушки, физическая проверка на IP-802BT проведена через macOS CUPS (USB-C); версия в `package.json` пока 2.4.2 |
 | **2.5.0 (в работе)** | Ветка `feat/tspl-crossplatform`: кроссплатформенная TSPL-печать (Win/macOS/Linux), QR (Nayuki), 1-bit canvas + шахматка/обводка, TSPL `BITMAP` + нативный `TEXT` font `"7"` OCR-B, транспорт Windows USB/Spooler, macOS IOKit/CUPS, Linux libusb-1.0, тесты и CI `tspl-*` |
 | **2.4.2** | Дефолт URL приёмки уточнён на точный путь Ozon `/p-api/inbound/Receive/ReceiveByScanV2` (в `receiveUrl` и README/popup placeholder); матчинг по-прежнему `url.includes(receiveUrl)` |
 | **2.4.1** | API приёмки Ozon: поддержан `POST /p-api/inbound/Receive/ReceiveByScanV2`; в popup добавлены настройки «Приёмка по скану: URL и поля ответа» — `receiveUrl`, `receiveAddressPath`, `receiveQrPath` (JSON-path с `[*]`/`[0]`/`[]`); QR приёмки берётся из `article.articles[].article.label` ответа, fallback — `Entity/Find`; встроенный структурный разбор оставлен для пустых путей; настройки прокидываются в `pageHook` через `SETTINGS`; тесты на реальном JSON из Ozon |

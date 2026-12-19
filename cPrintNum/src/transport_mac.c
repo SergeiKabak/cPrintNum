@@ -276,8 +276,12 @@ static int enum_usb_printers(PrinterDevice *out_list, int max_count, int count)
             (*intf)->GetInterfaceSubClass(intf, &sub);
 
             /* Класс 7 = printer; subclass 1 = printer (в т.ч. vendor-specific
-             * устройства, у которых subclass совпадает). */
-            if (cls == 7 || sub == 1) {
+             * устройства, у которых subclass совпадает). Также принимаем
+             * устройства по известному VID/PID IPRT LABELPrinter
+             * (0x3555:0x1145), даже если bInterfaceClass != 7.
+             * Принтер подключён по USB-C, macOS может не экспонировать
+             * интерфейс как класс Printer. */
+            {
                 UInt32 loc = 0;
                 UInt16 vid = 0;
                 UInt16 pid = 0;
@@ -285,12 +289,16 @@ static int enum_usb_printers(PrinterDevice *out_list, int max_count, int count)
                 UInt16 max_packet = 0;
                 char name[256];
                 char id[128];
+                int is_printer_iface = (cls == 7 || sub == 1);
+                int is_iprt = (vid == 0x3555 && pid == 0x1145);
 
                 (*intf)->GetLocationID(intf, &loc);
                 (*intf)->GetDeviceVendor(intf, &vid);
                 (*intf)->GetDeviceProduct(intf, &pid);
+                is_iprt = (vid == 0x3555 && pid == 0x1145);
                 usb_get_name(intf, service, vid, pid, name, sizeof(name));
-                if (find_bulk_out_pipe(intf, &pipe, &max_packet) == 0) {
+                if ((is_printer_iface || is_iprt) &&
+                    find_bulk_out_pipe(intf, &pipe, &max_packet) == 0) {
                     snprintf(id, sizeof(id), "usb:%08x:%04x:%04x",
                              (unsigned int)loc, (unsigned int)vid,
                              (unsigned int)pid);
@@ -345,26 +353,27 @@ static int usb_find_service(const char *usb_id, io_service_t *out_service,
             if (open_interface_plugin(service, &intf) == 0 && intf) {
                 UInt8 cls = 0;
                 UInt8 sub = 0;
+                UInt16 vid = 0;
+                UInt16 pid = 0;
                 (*intf)->GetInterfaceClass(intf, &cls);
                 (*intf)->GetInterfaceSubClass(intf, &sub);
-                if (cls == 7 || sub == 1) {
-                    UInt32 loc = 0;
-                    UInt16 vid = 0;
-                    UInt16 pid = 0;
-                    UInt8 pipe = 0;
-                    UInt16 max_packet = 0;
-                    (*intf)->GetLocationID(intf, &loc);
-                    (*intf)->GetDeviceVendor(intf, &vid);
-                    (*intf)->GetDeviceProduct(intf, &pid);
-                    if (loc == (UInt32)want_loc &&
-                        vid == (UInt16)want_vid &&
-                        pid == (UInt16)want_pid &&
-                        find_bulk_out_pipe(intf, &pipe, &max_packet) == 0) {
-                        *out_service = service;
-                        *out_intf = intf;
-                        found = 0;
-                        continue;
-                    }
+                (*intf)->GetDeviceVendor(intf, &vid);
+                (*intf)->GetDeviceProduct(intf, &pid);
+                int is_printer_iface = (cls == 7 || sub == 1);
+                int is_iprt = (vid == 0x3555 && pid == 0x1145);
+                UInt32 loc = 0;
+                UInt8 pipe = 0;
+                UInt16 max_packet = 0;
+                (*intf)->GetLocationID(intf, &loc);
+                if ((is_printer_iface || is_iprt) &&
+                    loc == (UInt32)want_loc &&
+                    vid == (UInt16)want_vid &&
+                    pid == (UInt16)want_pid &&
+                    find_bulk_out_pipe(intf, &pipe, &max_packet) == 0) {
+                    *out_service = service;
+                    *out_intf = intf;
+                    found = 0;
+                    continue;
                 }
                 (*intf)->Release(intf);
             }

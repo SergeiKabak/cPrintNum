@@ -807,6 +807,76 @@ sh tests/smoke_tspl.sh
 
 ---
 
+### 3.17. macOS: нативная сборка и печать через USB/CUPS
+
+На macOS служба собирается нативно (Clang + IOKit + CUPS), без Wine.
+
+**Сборка:**
+
+```bash
+cd cPrintNum
+./build_mac.sh          # -> dist/printnum-mac
+```
+
+**Посмотреть принтеры:**
+
+```bash
+./dist/printnum-mac --list-printers
+```
+
+При USB-C подключении принтер может появиться как CUPS-очередь (`cups:IPRT_IP_802BT`)
+или как USB-устройство (`usb:...`).
+
+**Запустить сервер:**
+
+```bash
+./dist/printnum-mac           # HTTP на 127.0.0.1:5000
+```
+
+**Выбрать принтер и напечатать:**
+
+```bash
+# выбрать принтер (имя из --list-printers)
+curl -s -X POST http://127.0.0.1:5000/config \
+  -H 'Content-Type: application/json' \
+  -d '{"printer":"IPRT_IP_802BT","paper":"43*25"}'
+
+# этикетка ячейки с QR товара (TSPL -> CUPS RAW -> USB)
+curl -s -X POST http://127.0.0.1:5000/print-number \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"163-1","qr":"ii19382868529"}'
+
+# комбинированная QR-этикетка
+curl -s -X POST http://127.0.0.1:5000/print-barcode \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"ii19382868529"}'
+```
+
+**Предпросмотр без принтера (PBM / TSPL-дамп):**
+
+```bash
+./dist/printnum-mac --tspl-dump "163-1" "ii19382868529" /tmp/label.tspl
+./dist/printnum-mac --pbm "163-1" "ii19382868529" /tmp/label.pbm
+cat /tmp/label.tspl   # должно быть: SIZE 43 mm, 25 mm / GAP 3 mm, 0 mm
+```
+
+**Конфиг** лежит в `~/Library/Application Support/PrintNum/config.json`
+(переопределяется переменной `PRINTNUM_CONFIG_DIR`).
+
+**Ограничения на macOS:**
+
+- `POST /service/install|uninstall` и `GET /service` — **заглушки**
+  (нет реальной автозагрузки через `launchd`); ответы `{"ok":true}` /
+  `{"installed":false}`.
+- Прямой USB-транспорт через `IOKit WritePipe` работает для интерфейсов
+  класса Printer (`bInterfaceClass == 7`). Для vendor-specific устройств
+  (как IPRT LABELPrinter, `bDeviceClass = 0`) используется CUPS-очередь:
+  TSPL-поток отдаётся в `CUPS_FORMAT_RAW` и уходит по USB-кабелю.
+- Физическая проверка на принтере IP-802BT проведена: печать через
+  CUPS-очередь `IPRT_IP_802BT` возвращает `OK`, данные уходят на принтер.
+
+---
+
 ## 4. Клиент (расширение)
 
 ### 4.1. Стек и версии
