@@ -63,6 +63,10 @@ export type ReceiveExtractionConfig = {
  *   GET /p-api/inbound/Receive/ReceiveByScanV2
  *   article.articles[].article.position.address  -> "164-10"
  *   article.articles[].article.label             -> "ii50310198162"
+ *
+ * В ответе бывает два объекта: контейнер («Картонная коробка», без position)
+ * и отправление («Отправление»). Для ячейки/QR берём только отправления
+ * (`article.typeName === "Отправление"` или `uiArticleType === ...POSTING`).
  */
 export const DEFAULT_RECEIVE_EXTRACTION: ReceiveExtractionConfig = {
   // Точная подстрока текущего запроса приёмки Ozon (ReceiveByScanV2).
@@ -129,6 +133,35 @@ function receiveRule(receive: ReceiveExtractionConfig): OzonRule | null {
     cell: { paths: cellPaths, mode: "auto" },
     qr: { paths: qrPaths, deepSearch: true },
     dedupe: "consecutive",
+  };
+}
+
+function isPostingArticleItem(item: unknown): boolean {
+  if (!item || typeof item !== "object") return false;
+  const article = (item as { article?: unknown }).article;
+  if (!article || typeof article !== "object") return false;
+  const a = article as { typeName?: unknown; uiArticleType?: unknown };
+  // Основной признак — enum типа; fallback — русское название типа.
+  if (a.uiArticleType === "GRPC_UI_ARTICLE_TYPE_POSTING") return true;
+  return typeof a.typeName === "string" && a.typeName.trim() === "Отправление";
+}
+
+/**
+ * Если в ответе приёмки есть контейнеры и отправления — оставляем только
+ * отправления, чтобы label/адрес не брались от «Картонной коробки».
+ */
+function preferPostingArticles(data: unknown): unknown {
+  if (!data || typeof data !== "object") return data;
+  const root = data as { article?: { articles?: unknown } };
+  const articles = root.article?.articles;
+  if (!Array.isArray(articles)) return data;
+
+  const postings = articles.filter(isPostingArticleItem);
+  if (!postings.length || postings.length === articles.length) return data;
+
+  return {
+    ...root,
+    article: { ...(root.article as object), articles: postings },
   };
 }
 
@@ -217,7 +250,7 @@ export function parsePlacement(
   if (recv) active.push(recv);
   active.push(...rules);
 
-  const candidate = evaluateRules(url, data, active);
+  const candidate = evaluateRules(url, preferPostingArticles(data), active);
   if (!candidate) return null;
 
   return normalizePlacement({

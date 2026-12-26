@@ -205,7 +205,8 @@ export default function AutoPrintPanel() {
             По умолчанию: <code>{DEFAULT_AUTO_PRINT.receiveUrl}</code> (подходит для
             ReceiveByScanV2), номер — <code>{DEFAULT_AUTO_PRINT.receiveAddressPath}</code>, QR —{" "}
             <code>{DEFAULT_AUTO_PRINT.receiveQrPath}</code>. Путь — через точку, массивы:{" "}
-            <code>articles[*]</code> или <code>articles[0]</code>.
+            <code>articles[*]</code> или <code>articles[0]</code>. Если объектов несколько, берутся
+            только «Отправление» (контейнеры пропускаются).
           </span>
         </div>
 
