@@ -3,9 +3,24 @@ declare const chrome: any;
 import { AUTO_PRINT_KEY, DEFAULT_AUTO_PRINT } from "@/utils/autoPrintSettings";
 import { handleAutoPrint } from "@/utils/autoPrint";
 import { refreshRules } from "@/utils/rulesStore";
+import {
+  applyUpdateBadge,
+  checkForUpdate,
+  getUpdateInfo,
+  type UpdateInfo,
+} from "@/utils/updateCheck";
 
 export default defineBackground({
   async main() {
+    /** Проверка новой версии расширения + бейдж NEW на иконке. */
+    const runUpdateCheck = async (force: boolean): Promise<UpdateInfo> => {
+      const info = await checkForUpdate(force);
+      applyUpdateBadge(info);
+      return info;
+    };
+
+    // Показать бейдж сразу по сохранённому состоянию (без ожидания сети).
+    void getUpdateInfo().then((info) => applyUpdateBadge(info));
     // ========================================================
     // Автопечать: миграция настроек.
     //
@@ -29,12 +44,15 @@ export default defineBackground({
       }
       // Правила перехвата: подтянуть с GitHub Pages (если есть сеть).
       void refreshRules(true);
+      // Проверить новую версию расширения.
+      void runUpdateCheck(true);
     });
 
     // При старте браузера — обновить правила, если кэш устарел.
     if (chrome.runtime.onStartup) {
       chrome.runtime.onStartup.addListener(() => {
         void refreshRules(false);
+        void runUpdateCheck(false);
       });
     }
 
@@ -91,6 +109,13 @@ export default defineBackground({
               ...(state.error ? { error: state.error } : {}),
             }),
           )
+          .catch((err) => sendResponse?.({ ok: false, error: String(err) }));
+        return true;
+      }
+
+      if (message?.action === "checkUpdate") {
+        runUpdateCheck(message.force === true)
+          .then((info) => sendResponse?.({ ok: true, info }))
           .catch((err) => sendResponse?.({ ok: false, error: String(err) }));
         return true;
       }

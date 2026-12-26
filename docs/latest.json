@@ -1,0 +1,6 @@
+{
+  "version": "2.5.1",
+  "releaseUrl": "https://github.com/SergeiKabak/cPrintNum/releases/latest",
+  "downloadUrl": "https://github.com/SergeiKabak/cPrintNum/releases/latest/download/install.ps1",
+  "notes": "Автопечать только на приёмке; блокировка «Возврат» и «Прямой поток»"
+}

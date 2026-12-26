@@ -1,5 +1,6 @@
 import { useEffect } from "preact/hooks";
 
+import UpdateBanner from "./UpdateBanner";
 import StatusPrinting from "./statusPrinting";
 import PrintSettingsPanel from "./PrintSettingsPanel";
 import AutoPrintPanel from "./AutoPrintPanel";
@@ -16,6 +17,8 @@ function App() {
 
   return (
     <div className="flex flex-col w-full p-3 items-stretch gap-3">
+      <UpdateBanner />
+
       <StatusPrinting />
 
       <PrintSettingsPanel />
