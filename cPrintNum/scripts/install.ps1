@@ -17,6 +17,8 @@
 
 param(
     [string]$InstallDir = "",
+    [ValidateSet("gdi", "tspl")]
+    [string]$Engine = "gdi",
     [switch]$NoBrowser
 )
 
@@ -221,7 +223,7 @@ $tsplName  = "printnum-tspl-$version-windows.exe"
 $tmpDir    = Join-Path $env:TEMP ("printnum-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 
-Write-Host "  Версия: v$version"
+Write-Host "  Версия: v$version ($(if ($Engine -eq 'tspl') { 'TSPL' } else { 'GDI драйвер' }))"
 Write-Host "  Скачиваю $zipName ..."
 $zipPath = Join-Path $tmpDir $zipName
 try {
@@ -235,12 +237,14 @@ try {
 
 $tsplPath = Join-Path $tmpDir $tsplName
 $tsplOk = $false
-try {
-    Write-Host "  Скачиваю TSPL-службу $tsplName ..."
-    Invoke-WebRequest -UseBasicParsing -Uri "$baseAsset/$tsplName" -OutFile $tsplPath -TimeoutSec 180
-    if ((Get-Item $tsplPath).Length -gt 50000) { $tsplOk = $true }
-} catch {
-    Write-Host "  TSPL-служба не скачалась — оставлю GDI-версию из архива." -ForegroundColor Yellow
+if ($Engine -eq "tspl") {
+    try {
+        Write-Host "  Скачиваю TSPL-службу $tsplName ..."
+        Invoke-WebRequest -UseBasicParsing -Uri "$baseAsset/$tsplName" -OutFile $tsplPath -TimeoutSec 180
+        if ((Get-Item $tsplPath).Length -gt 50000) { $tsplOk = $true }
+    } catch {
+        Write-Host "  TSPL-служба не скачалась — оставлю GDI-версию из архива." -ForegroundColor Yellow
+    }
 }
 
 # ---------- распаковка ----------
@@ -278,9 +282,11 @@ Get-ChildItem $srcDir -Force | ForEach-Object {
     }
 }
 
-if ($tsplOk) {
+if ($Engine -eq "tspl" -and $tsplOk) {
     Copy-Item $tsplPath -Destination (Join-Path $dest "printnum-win7.exe") -Force
     Write-Step "Установлена TSPL-служба (Windows)."
+} else {
+    Write-Step "Установлена GDI-служба (печать через драйвер Windows)."
 }
 
 # ---------- конфиг службы в %APPDATA%\PrintNum ----------
@@ -301,10 +307,13 @@ if (-not $cfg) {
 }
 
 Ensure-Cfg $cfg "paper" "43*25"
+Ensure-Cfg $cfg "printerMode" "gdi"
 Ensure-Cfg $cfg "rawTransport" "spooler"
-Ensure-Cfg $cfg "tsplFont" "raster"
+if ($Engine -eq "tspl") { Ensure-Cfg $cfg "tsplFont" "raster" }
 Ensure-Cfg $cfg "qrWithNumber" $true
 Ensure-Cfg $cfg "qrModulePx" 3
+$qrProp = $cfg.PSObject.Properties["qrModulePx"]
+if ($qrProp -and ($qrProp.Value -eq 2)) { $qrProp.Value = 3 }
 Ensure-Cfg $cfg "checker" $true
 Ensure-Cfg $cfg "outline" $true
 Ensure-Cfg $cfg "outlineMm" 5

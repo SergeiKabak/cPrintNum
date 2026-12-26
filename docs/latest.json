@@ -1,6 +1,6 @@
 {
-  "version": "2.5.6",
+  "version": "2.5.7",
   "releaseUrl": "https://github.com/SergeiKabak/cPrintNum/releases/latest",
   "downloadUrl": "https://github.com/SergeiKabak/cPrintNum/releases/latest/download/install.ps1",
-  "notes": "TSPL: idNum/endLine/hybrid как в GDI; модуль QR по умолчанию снова 3 px; установка за один запуск"
+  "notes": "Установщик по умолчанию ставит GDI-службу (печать через драйвер Windows), TSPL — опционально -Engine tspl; QR-модуль 3 px; idNum как в GDI"
 }
