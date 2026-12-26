@@ -1087,6 +1087,104 @@ static void draw_centered_text(Canvas *c, const Config *cfg, const char *text,
     }
 }
 
+typedef struct {
+    char main_text[256];
+    char header_text[256];
+    int show_header;
+    int force_left_header;
+    int underline;
+    int bold;
+} TsplLabelText;
+
+static int all_digits_str(const char *s) {
+    if (!s || !s[0]) return 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return 0;
+    }
+    return 1;
+}
+
+/* Повторяет prepare_label_data() из GDI-сборки: idNum/endLine/hybrid. */
+static void prepare_tspl_label_text(const Config *c, const char *text,
+                                    TsplLabelText *out) {
+    const char *dash;
+    char raw_main[256];
+    char raw_header[256];
+    memset(out, 0, sizeof(*out));
+    if (!text) text = "";
+
+    if (text[0] == '-' && all_digits_str(text + 1)) {
+        str_copy(out->main_text, sizeof(out->main_text), text);
+        out->bold = number_is_bold(c, text);
+        out->underline = c->end_line;
+        if (!c->end_line) str_append(out->main_text, sizeof(out->main_text), ".");
+        return;
+    }
+
+    raw_main[0] = 0;
+    raw_header[0] = 0;
+    dash = text;
+    while (*dash && *dash != '-') dash++;
+    if (*dash == '-') {
+        size_t n = (size_t)(dash - text);
+        if (n > 255) n = 255;
+        memcpy(raw_main, text, n);
+        raw_main[n] = 0;
+        str_copy(raw_header, sizeof(raw_header), dash + 1);
+    } else {
+        str_copy(raw_main, sizeof(raw_main), text);
+    }
+
+    {
+        int bold = number_is_bold(c, text);
+        if (bold && raw_header[0]) {
+            /* hybrid: мелкая первая часть с дефисом, крупная — вторая */
+            str_copy(out->header_text, sizeof(out->header_text), raw_main);
+            str_copy(out->main_text, sizeof(out->main_text), raw_header);
+            out->force_left_header = 1;
+            out->show_header = 1;
+        } else {
+            str_copy(out->main_text, sizeof(out->main_text), raw_main);
+            out->show_header = raw_header[0] && c->id_num;
+            if (out->show_header) {
+                str_copy(out->header_text, sizeof(out->header_text), raw_header);
+            }
+        }
+        out->bold = bold;
+    }
+
+    if (out->show_header && out->header_text[0]) {
+        char tmp[260];
+        tmp[0] = 0;
+        if (out->force_left_header) {
+            str_append(tmp, sizeof(tmp), out->header_text);
+            str_append(tmp, sizeof(tmp), "-");
+        } else {
+            str_append(tmp, sizeof(tmp), "-");
+            str_append(tmp, sizeof(tmp), out->header_text);
+        }
+        str_copy(out->header_text, sizeof(out->header_text), tmp);
+    }
+
+    out->underline = c->end_line;
+    if (!c->end_line) str_append(out->main_text, sizeof(out->main_text), ".");
+}
+
+/* Мелкий колонтитул (idNum/hybrid) в правом верхнем углу области номера. */
+static void draw_tspl_header(Canvas *out, const Config *c, const char *header,
+                             int area_x, int area_w, int area_y, int h) {
+    int start, sz, tw, tx, ty;
+    if (!header || !header[0] || area_w < 8) return;
+    start = h * 20 / 100;
+    if (start < 8) start = 8;
+    sz = fit_text_size(header, area_w, h / 3, 0, start);
+    tw = canvas_text_width(header, sz, 0);
+    tx = area_x + area_w - tw;
+    if (tx < area_x) tx = area_x;
+    ty = area_y < 0 ? 0 : area_y;
+    draw_text_cfg(out, c, tx, ty, header, sz, 0);
+}
+
 /* TSPL built-in font cell sizes at multiplier 1 (from TSPL/TSPL2 manual). */
 static int tspl_font_cell(const char *font, int *cw, int *ch) {
     if (!font || !font[0]) return 0;
@@ -1155,6 +1253,9 @@ static int build_number_label(const Config *c, const char *text,
     if (canvas_init(out, w, h) != 0) return -1;
     canvas_clear(out);
 
+    TsplLabelText lt;
+    prepare_tspl_label_text(c, text, &lt);
+
     use_qr = (c->qr_with_number && qr_text && qr_text[0]) ? qr_text : NULL;
     if (use_qr) {
         QrMatrix qr;
@@ -1217,7 +1318,6 @@ static int build_number_label(const Config *c, const char *text,
             int area_w = text_w - 8;
             int area_y = margin_y;
             int area_h = h - 2 * margin_y;
-            int bold = number_is_bold(c, text);
             if (area_h < 1) {
                 area_y = 0;
                 area_h = h;
@@ -1227,16 +1327,19 @@ static int build_number_label(const Config *c, const char *text,
                 area_w = text_w;
             }
             if (!(tspl_font_is_native(c) &&
-                  layout_native_text(info, c, text, area_x, area_y,
+                  layout_native_text(info, c, lt.main_text, area_x, area_y,
                                      area_w, area_h))) {
-                draw_centered_text(out, c, text, area_x, area_y, area_w, area_h,
-                                   bold, c->end_line, area_h);
+                draw_centered_text(out, c, lt.main_text, area_x, area_y, area_w, area_h,
+                                   lt.bold, lt.underline, area_h);
+            }
+            if (lt.show_header) {
+                draw_tspl_header(out, c, lt.header_text, area_x, area_w, area_y, h);
             }
         }
     } else {
         int margin_x = w * 5 / 100;
         int margin_y = h * 5 / 100;
-        int area_w, area_h, bold;
+        int area_w, area_h;
         if (margin_x < 4) margin_x = 4;
         if (margin_y < 4) margin_y = 4;
         area_w = w - 2 * margin_x;
@@ -1249,12 +1352,14 @@ static int build_number_label(const Config *c, const char *text,
             margin_y = 0;
             area_h = h;
         }
-        bold = number_is_bold(c, text);
         if (!(tspl_font_is_native(c) &&
-              layout_native_text(info, c, text, margin_x, margin_y,
+              layout_native_text(info, c, lt.main_text, margin_x, margin_y,
                                  area_w, area_h))) {
-            draw_centered_text(out, c, text, margin_x, margin_y, area_w, area_h,
-                               bold, c->end_line, area_h);
+            draw_centered_text(out, c, lt.main_text, margin_x, margin_y, area_w, area_h,
+                               lt.bold, lt.underline, area_h);
+        }
+        if (lt.show_header) {
+            draw_tspl_header(out, c, lt.header_text, margin_x, area_w, margin_y, h);
         }
     }
     return 0;
