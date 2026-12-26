@@ -20,13 +20,12 @@
 
 import {
   DEFAULT_RECEIVE_EXTRACTION,
-  findBarcode,
   isInterestingUrl,
   parsePlacement,
   type Placement,
   type ReceiveExtractionConfig,
 } from "@/utils/ozonPlacements";
-import { DEFAULT_RULES, normalizeRulesConfig, type OzonRule } from "@/utils/ozonRules";
+import { DEFAULT_RULES, findBarcode, normalizeRulesConfig, type OzonRule } from "@/utils/ozonRules";
 import {
   POSTINGS_ENDPOINT,
   SEARCH_ENDPOINT,
@@ -660,7 +659,7 @@ export default defineUnlistedScript({
         return;
       }
       if (!json) return;
-      if (json.length > 60000) json = json.slice(0, 60000);
+      if (json.length > 100000) return; /* слишком большой ответ — не захватываем */
 
       window.postMessage(
         { source: "PrintNum", type: "CAPTURE", payload: { url, at: Date.now(), json } },

@@ -290,7 +290,7 @@ static int enum_usb_printers(PrinterDevice *out_list, int max_count, int count)
                 char name[256];
                 char id[128];
                 int is_printer_iface = (cls == 7 || sub == 1);
-                int is_iprt = (vid == 0x3555 && pid == 0x1145);
+                int is_iprt;
 
                 (*intf)->GetLocationID(intf, &loc);
                 (*intf)->GetDeviceVendor(intf, &vid);

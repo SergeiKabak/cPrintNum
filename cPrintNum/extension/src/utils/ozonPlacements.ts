@@ -31,25 +31,9 @@ import {
   DEFAULT_RULES,
   SHELF_CODE_RE,
   evaluateRules,
-  extractJsonPath,
-  findBarcode,
   matchesAnyRule,
-  shelfToCode,
   type OzonRule,
-  type OzonRulesConfig,
 } from "@/utils/ozonRules";
-
-export {
-  DEFAULT_RULES,
-  SHELF_CODE_RE,
-  evaluateRules,
-  extractJsonPath,
-  findBarcode,
-  matchesAnyRule,
-  shelfToCode,
-  type OzonRule,
-  type OzonRulesConfig,
-};
 
 /** Настройки приёмки по скану: URL-подстрока и JSON-пути к значениям ответа. */
 export type ReceiveExtractionConfig = {
