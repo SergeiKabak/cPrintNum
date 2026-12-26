@@ -45,3 +45,13 @@ export const workPathNames = {
   /** Приёмка: DOM-наблюдатель за списком ячеек. */
   recommendation: "/receiving-v2/main",
 };
+
+/**
+ * Страница приёмки (`/receiving-v2/main` и её подпути).
+ * Автопечать разрешена только здесь: на `/search`, выдаче и других
+ * экранах XHR-хук видит те же эндпоинты Ozon, но печатать нельзя.
+ */
+export function isReceivingPath(pathname: string): boolean {
+  const base = workPathNames.recommendation;
+  return pathname === base || pathname.startsWith(`${base}/`);
+}

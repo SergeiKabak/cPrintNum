@@ -334,6 +334,17 @@ export function ruleConfigUsable(cfg: unknown): cfg is OzonRulesConfig {
 export const SHELF_CODE_RE = /^-\d{1,4}$/;
 
 /**
+ * Подписи-ячейки, которые печатать нельзя: «Возврат-27», «Прямой поток-5».
+ * Возвраты и прямой поток — текстовые метки, а не номера ячеек/полок;
+ * печатать их (в т.ч. преобразуя «Возврат-27» в «-27») не нужно.
+ */
+const BLOCKED_LABEL_RE = /^(?:возврат|прямой\s+поток)(?:$|[\s\-\u2010-\u2015\u2212])/i;
+
+export function isBlockedLabel(raw: unknown): boolean {
+  return typeof raw === "string" && BLOCKED_LABEL_RE.test(raw.trim());
+}
+
+/**
  * `"Ozon Полка-88"` → `-88`, `"Возврат-27"` → `-27`.
  *
  * Дефис поддерживает разные варианты написания: «Полка-88», «Полка 88»,
@@ -401,9 +412,10 @@ export function pickQrCode(obj: Record<string, unknown> | null | undefined): str
   return null;
 }
 
-/** Ячейка/полка из строки (auto): полка (Полка/Возврат) или номер ячейки. */
+/** Ячейка/полка из строки (auto): полка (Полка) или номер ячейки. */
 export function cellOrShelf(raw: unknown): { text: string; kind: "cell" | "shelf" } | null {
   if (typeof raw !== "string") return null;
+  if (isBlockedLabel(raw)) return null;
 
   const shelf = shelfToCode(raw);
   if (shelf) return { text: shelf, kind: "shelf" };
@@ -552,6 +564,9 @@ function extractCell(
       const raw = value.trim();
       const s = applyTransforms(raw, cell.transform);
       if (!s) continue;
+      // «Возврат-N» и «Прямой поток-N» не печатаем ни в одном режиме,
+      // в том числе если правило преобразовало их в «-N».
+      if (isBlockedLabel(raw) || isBlockedLabel(s)) continue;
 
       if (mode === "shelfOnly") {
         const shelf = shelfToCode(s);

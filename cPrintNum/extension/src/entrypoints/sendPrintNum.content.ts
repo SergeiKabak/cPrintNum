@@ -1,6 +1,6 @@
 declare const chrome: any;
 
-import { SELECTORS, CELL_CODE_RE, workPathNames } from "@/utils/constants";
+import { SELECTORS, CELL_CODE_RE, isReceivingPath } from "@/utils/constants";
 import { subscribe } from "@/utils/observer";
 import { registerScannerSimulator, onSimulatedScan } from "@/utils/scannerSimulator";
 import {
@@ -32,6 +32,11 @@ export default defineContentScript({
      * там дедупликация, проверка режима и HTTP-запрос к C-службе.
      */
     function requestPrint(placement: Placement): Promise<boolean> {
+      // Автопечать разрешена только на странице приёмки (`/receiving-v2/main`).
+      // На `/search`, выдаче и остальных экранах XHR-хук тоже видит ответы
+      // Ozon, но печатать оттуда нельзя.
+      if (!isReceivingPath(location.pathname)) return Promise.resolve(false);
+
       return new Promise((resolve) => {
         try {
           // После обновления расширения старый content script уже невалиден.
@@ -237,7 +242,7 @@ export default defineContentScript({
         return;
       }
 
-      if (location.pathname !== workPathNames.recommendation) {
+      if (!isReceivingPath(location.pathname)) {
         resetState();
         return;
       }
