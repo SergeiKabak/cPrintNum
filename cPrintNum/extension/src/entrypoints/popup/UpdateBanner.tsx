@@ -42,13 +42,10 @@ export default function UpdateBanner() {
 
     // При открытии popup проверяем через фон (TTL не даст дёргать сеть часто).
     try {
-      chrome.runtime.sendMessage(
-        { action: "checkUpdate", force: false },
-        (response: any) => {
-          void chrome.runtime.lastError;
-          if (alive && response?.info) setInfo(response.info);
-        },
-      );
+      chrome.runtime.sendMessage({ action: "checkUpdate", force: false }, (response: any) => {
+        void chrome.runtime.lastError;
+        if (alive && response?.info) setInfo(response.info);
+      });
     } catch {
       // ignore
     }
@@ -66,15 +63,12 @@ export default function UpdateBanner() {
   const requestCheck = (force: boolean) => {
     setChecking(true);
     try {
-      chrome.runtime.sendMessage(
-        { action: "checkUpdate", force },
-        (response: any) => {
-          void chrome.runtime.lastError;
-          setChecking(false);
-          if (force) setJustChecked(true);
-          if (response?.info) setInfo(response.info);
-        },
-      );
+      chrome.runtime.sendMessage({ action: "checkUpdate", force }, (response: any) => {
+        void chrome.runtime.lastError;
+        setChecking(false);
+        if (force) setJustChecked(true);
+        if (response?.info) setInfo(response.info);
+      });
     } catch {
       setChecking(false);
     }
