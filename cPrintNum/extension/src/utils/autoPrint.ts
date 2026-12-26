@@ -3,7 +3,7 @@
  *
  * Здесь сосредоточены:
  * - проверка настроек и режима (`dom` / `xhr` / `both`);
- * - дедупликация повторов резолвера (та же ячейка подряд);
+ * - дедупликация повторов ячеек в пределах `dedupeMs` (не только подряд);
  * - проверка поддержки полок backend'ом (`features:["shelf-dash"]`);
  * - отправка в C-службу через `POST /print-number`.
  *
@@ -17,6 +17,7 @@ import {
   AUTO_PRINT_KEY,
   LAST_AUTO_PRINT_EVENT_KEY,
   LAST_AUTO_PRINT_KEY,
+  RECENT_AUTO_PRINTS_KEY,
   SHELF_FEATURE,
   normalizeAutoPrint,
   type AutoPrintEvent,
@@ -29,6 +30,27 @@ type LastAutoPrint = {
   kind: "cell" | "shelf";
   at: number;
 };
+
+/** Сколько последних печатей хранить для окна дублей. */
+const MAX_RECENT_PRINTS = 200;
+
+function normalizeRecent(value: unknown): LastAutoPrint[] {
+  if (!Array.isArray(value)) return [];
+  const out: LastAutoPrint[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Partial<LastAutoPrint>;
+    if (
+      typeof rec.text === "string" &&
+      (rec.kind === "cell" || rec.kind === "shelf") &&
+      typeof rec.at === "number" &&
+      Number.isFinite(rec.at)
+    ) {
+      out.push({ text: rec.text, kind: rec.kind, at: rec.at });
+    }
+  }
+  return out.slice(-MAX_RECENT_PRINTS);
+}
 
 /** Кэш `features` из `/config`, чтобы не дёргать backend на каждую печать. */
 const FEATURES_TTL_MS = 30_000;
@@ -67,22 +89,35 @@ function isAllowed(placement: Placement, settings: AutoPrintSettings): boolean {
 }
 
 async function isDuplicate(placement: Placement, settings: AutoPrintSettings): Promise<boolean> {
-  const result = await chrome.storage.local.get(LAST_AUTO_PRINT_KEY);
+  const result = await chrome.storage.local.get([LAST_AUTO_PRINT_KEY, RECENT_AUTO_PRINTS_KEY]);
   const last = result?.[LAST_AUTO_PRINT_KEY] as LastAutoPrint | undefined;
+  const recent = normalizeRecent(result?.[RECENT_AUTO_PRINTS_KEY]);
+  const now = Date.now();
 
-  if (!last || last.text !== placement.text || last.kind !== placement.kind) {
-    return false;
-  }
+  const sameEntry = (entry: LastAutoPrint) =>
+    entry.text === placement.text && entry.kind === placement.kind;
 
-  const age = Date.now() - last.at;
-
-  // Ячейка из резолвера: не печатаем ту же самую подряд в пределах окна.
-  if (placement.dedupe === "consecutive" && age < settings.dedupeMs) {
-    return true;
+  // Ячейка: не печатаем, если точно такая же ячейка уже печаталась в пределах
+  // dedupeMs — даже если между повторами были другие ячейки.
+  if (settings.dedupeMs > 0 && placement.kind === "cell") {
+    if (recent.some((entry) => sameEntry(entry) && now - entry.at < settings.dedupeMs)) {
+      return true;
+    }
+    // Миграция со старой схемы: раньше хранилась только последняя печать.
+    if (last && sameEntry(last) && now - last.at < settings.dedupeMs) return true;
+  } else if (last && sameEntry(last)) {
+    const age = now - last.at;
+    // Совместимость с прежней логикой для не-ячеек (правило consecutive).
+    if (placement.dedupe === "consecutive" && age < settings.dedupeMs) return true;
   }
 
   // Режим both: DOM и XHR могут сообщить об одном и том же размещении.
-  if (settings.mode === "both" && age < settings.overlapGuardMs) {
+  if (
+    last &&
+    sameEntry(last) &&
+    settings.mode === "both" &&
+    now - last.at < settings.overlapGuardMs
+  ) {
     return true;
   }
 
@@ -161,8 +196,26 @@ export async function handleAutoPrint(value: unknown): Promise<AutoPrintEvent | 
     );
 
     if (res.ok) {
-      // Один storage.set вместо двух: раньше событие и lastAutoPrint
-      // писались отдельными IPC-вызовами.
+      // Один storage.set вместо нескольких: событие, последняя печать и
+      // список последних ячеек для окна дублей.
+      const stored = await chrome.storage.local.get([LAST_AUTO_PRINT_KEY, RECENT_AUTO_PRINTS_KEY]);
+      const prevRecent = normalizeRecent(stored?.[RECENT_AUTO_PRINTS_KEY]);
+      const prevLast = stored?.[LAST_AUTO_PRINT_KEY] as LastAutoPrint | undefined;
+      // Подхватить lastAutoPrint от старой версии, чтобы окно не терялось.
+      if (
+        prevLast &&
+        typeof prevLast.text === "string" &&
+        (prevLast.kind === "cell" || prevLast.kind === "shelf") &&
+        typeof prevLast.at === "number" &&
+        !prevRecent.some(
+          (e) => e.text === prevLast.text && e.kind === prevLast.kind && e.at === prevLast.at,
+        )
+      ) {
+        prevRecent.push({ text: prevLast.text, kind: prevLast.kind, at: prevLast.at });
+      }
+      prevRecent.push({ text: placement.text, kind: placement.kind, at: event.at });
+      const recent = prevRecent.slice(-MAX_RECENT_PRINTS);
+
       await chrome.storage.local.set({
         [LAST_AUTO_PRINT_EVENT_KEY]: event,
         [LAST_AUTO_PRINT_KEY]: {
@@ -170,6 +223,7 @@ export async function handleAutoPrint(value: unknown): Promise<AutoPrintEvent | 
           kind: placement.kind,
           at: event.at,
         } satisfies LastAutoPrint,
+        [RECENT_AUTO_PRINTS_KEY]: recent,
       });
       console.info(
         `[PrintNum:auto] напечатано: ${placement.text}` +

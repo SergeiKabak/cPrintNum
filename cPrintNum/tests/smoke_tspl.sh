@@ -91,11 +91,11 @@ while [ "$i" -lt 50 ]; do
 done
 [ "$READY" -eq 1 ] || fail "сервер не поднялся на 127.0.0.1:5000"
 
-# GET /config: features tspl-raw, qrModulePx=3
+# GET /config: features tspl-raw, qrModulePx=2
 CODE=$(curl -s --max-time 5 -o "$WORK_DIR/config.json" -w '%{http_code}' "$BASE/config")
 [ "$CODE" = "200" ] || fail "GET /config: HTTP $CODE"
 grep -q '"tspl-raw"' "$WORK_DIR/config.json" || fail "в features нет tspl-raw"
-grep -q '"qrModulePx":3' "$WORK_DIR/config.json" || fail "qrModulePx по умолчанию не 3"
+grep -q '"qrModulePx":2' "$WORK_DIR/config.json" || fail "qrModulePx по умолчанию не 2"
 
 # POST /config: previewDir=<tmp>
 POST_CFG=$(printf '{"previewDir":"%s"}' "$PREVIEW_DIR")

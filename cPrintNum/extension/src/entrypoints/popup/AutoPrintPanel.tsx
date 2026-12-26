@@ -212,13 +212,13 @@ export default function AutoPrintPanel() {
         {/* Дедупликация */}
         <label className="flex items-center justify-between gap-2">
           <span className="text-[11px] font-medium text-muted-foreground">
-            Не повторять ячейку, мс
+            Не повторять ячейку в течение, мс
           </span>
           <input
             type="number"
             value={settings.dedupeMs}
             min={0}
-            max={60000}
+            max={3600000}
             step={500}
             onInput={(e) => {
               const v = Number((e.target as HTMLInputElement).value);

@@ -9,6 +9,8 @@ import { DEFAULT_RECEIVE_EXTRACTION } from "@/utils/ozonPlacements";
 export const AUTO_PRINT_KEY = "autoPrint";
 export const LAST_AUTO_PRINT_KEY = "lastAutoPrint";
 export const LAST_AUTO_PRINT_EVENT_KEY = "lastAutoPrintEvent";
+/** Последние напечатанные ячейки (для окна дублей dedupeMs). */
+export const RECENT_AUTO_PRINTS_KEY = "recentAutoPrints";
 
 /** Возможность backend'а, которую проверяем перед печатью полок. */
 export const SHELF_FEATURE = "shelf-dash";
@@ -24,7 +26,7 @@ export type AutoPrintSettings = {
   packing: boolean;
   /** Печатать по `Resolver/GetResolveEntity` (срабатывает на скан). */
   resolve: boolean;
-  /** Окно подавления повтора для резолвера (та же ячейка подряд), мс. */
+  /** Не печатать ту же ячейку повторно в пределах окна, мс (0 — выключить). */
   dedupeMs: number;
   /** Защита DOM+XHR от двойной печати в режиме `both`, мс. */
   overlapGuardMs: number;
@@ -89,7 +91,7 @@ export function normalizeAutoPrint(value: unknown): AutoPrintSettings {
     shelf: typeof v.shelf === "boolean" ? v.shelf : DEFAULT_AUTO_PRINT.shelf,
     packing: typeof v.packing === "boolean" ? v.packing : DEFAULT_AUTO_PRINT.packing,
     resolve: typeof v.resolve === "boolean" ? v.resolve : DEFAULT_AUTO_PRINT.resolve,
-    dedupeMs: clampInt(v.dedupeMs, 0, 60000, DEFAULT_AUTO_PRINT.dedupeMs),
+    dedupeMs: clampInt(v.dedupeMs, 0, 3600000, DEFAULT_AUTO_PRINT.dedupeMs),
     overlapGuardMs: clampInt(v.overlapGuardMs, 0, 10000, DEFAULT_AUTO_PRINT.overlapGuardMs),
     receiveUrl: textSetting(v.receiveUrl, DEFAULT_AUTO_PRINT.receiveUrl),
     receiveAddressPath: textSetting(v.receiveAddressPath, DEFAULT_AUTO_PRINT.receiveAddressPath),
