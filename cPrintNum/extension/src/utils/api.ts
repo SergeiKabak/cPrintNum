@@ -42,6 +42,10 @@ export type PrintSettings = {
   running: boolean;
   /** Печатать QR товара рядом с номером (без точки). */
   qrWithNumber: boolean;
+  /** Размер модуля QR в пикселях: 0 — авто, 2–8 (обычно 3 = 0.375 мм при 203 dpi). */
+  qrModulePx?: number;
+  /** Шрифт TSPL-службы: "raster" или встроенный TSPL "1".."8" ("7" = OCR-B 21×27). */
+  tsplFont?: string;
   /** Шахматная заливка цифры (экономия термоголовки). */
   checker: boolean;
   /** Размер клетки шахматки в 0.1 мм (10 = 1.0 мм). */

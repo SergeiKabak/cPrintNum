@@ -326,6 +326,61 @@ export default function PrintSettingsPanel() {
             )}
           </div>
 
+          {/* TSPL: шрифт номера и размер модуля QR (общие поля config.json). */}
+          <div className="flex flex-col gap-2 pt-2 mt-1 border-t border-border/50">
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium text-muted-foreground">Модуль QR</span>
+              <select
+                value={String(settings.qrModulePx ?? 3)}
+                onChange={(e) =>
+                  patch({ qrModulePx: Number((e.target as HTMLSelectElement).value) })
+                }
+                className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs outline-none focus:ring-2 focus:ring-ring"
+              >
+                <option value="0">Авто (по размеру этикетки)</option>
+                <option value="2">2 px — 0.25 мм (рискованно)</option>
+                <option value="3">3 px — 0.375 мм (рекомендуется)</option>
+                <option value="4">4 px — 0.50 мм</option>
+                <option value="5">5 px — 0.625 мм</option>
+                <option value="6">6 px — 0.75 мм</option>
+              </select>
+              <span className="text-[10px] text-muted-foreground leading-tight">
+                Для v1 (21×21) модуль 3 px = 87×87 px, 2 px = 58×58 px. На 2 px проверяйте
+                читаемость сканером.
+              </span>
+            </label>
+
+            {(settings.features?.includes("tspl-font") ||
+              settings.features?.includes("tspl-raw") ||
+              settings.tsplFont !== undefined) && (
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  Шрифт TSPL (для TSPL-службы)
+                </span>
+                <select
+                  value={settings.tsplFont || "raster"}
+                  onChange={(e) => patch({ tsplFont: (e.target as HTMLSelectElement).value })}
+                  className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs outline-none focus:ring-2 focus:ring-ring"
+                >
+                  <option value="raster">Растровый (встроенный 5×7, как в GDI)</option>
+                  <option value="1">1 — 8×12 (ASCII)</option>
+                  <option value="2">2 — 12×20 (ASCII)</option>
+                  <option value="3">3 — 16×24 (ASCII)</option>
+                  <option value="4">4 — 24×32 (ASCII)</option>
+                  <option value="5">5 — 32×48 (ASCII)</option>
+                  <option value="6">6 — 14×19 OCR-B</option>
+                  <option value="7">7 — 21×27 OCR-B (рекомендуется)</option>
+                  <option value="8">8 — 21×27</option>
+                </select>
+                <span className="text-[10px] text-muted-foreground leading-tight">
+                  Встроенные шрифты языка TSPL. «Растровый» рисует цифры в 1-bit холсте (с
+                  шахматкой/обводкой); нативные шрифты передаются командой TEXT — шахматка к ним не
+                  применяется.
+                </span>
+              </label>
+            )}
+          </div>
+
           {/* Шахматка + обводка: раньше задавались только в config.json. */}
           <div className="flex flex-col gap-2 pt-2 mt-1 border-t border-border/50">
             <Checkbox
