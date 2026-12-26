@@ -492,6 +492,7 @@ static BOOL json_papers(const wchar_t *json, Config *c) {
     int count = 0;
     while (*p && *p != L']' && count < MAX_PAPERS) {
         while (*p == L' ' || *p == L',' || *p == L'\n' || *p == L'\r' || *p == L'\t') p++;
+        if (!*p || *p == L']') break;
         if (*p == L'"') {
             p++;
             int i = 0;
@@ -815,8 +816,10 @@ static BOOL status_printer(const wchar_t *name) {
     const DWORD attr = p2->Attributes;
     BOOL result = TRUE;
 
-    if (attr & 0x00000400) result = FALSE;              // WORK_OFFLINE
-    else if (status & PRINTER_STATUS_ERROR) result = FALSE;
+    // WORK_OFFLINE (0x400) у USB-драйверов вроде IP-802BT бывает выставлен
+    // без реальной ошибки; ориентируемся на Status, как это делает printer.
+    (void)attr;
+    if (status & PRINTER_STATUS_ERROR) result = FALSE;
     else if (status & PRINTER_STATUS_OFFLINE) result = FALSE;
     else if (status & PRINTER_STATUS_PAPER_JAM) result = FALSE;
     else if (status & PRINTER_STATUS_PAPER_OUT) result = FALSE;
