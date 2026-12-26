@@ -473,7 +473,7 @@ static void cfg_defaults(Config *c) {
     c->expand = 500;
     c->running = 1;
     c->qr_with_number = 1;
-    c->qr_module_px = 2; /* TSPL: 2 px — компактный QR, больше места номеру */
+    c->qr_module_px = 3; /* 3 px = 0.375 мм при 203 dpi */
     str_copy(c->printer_mode, sizeof(c->printer_mode), "gdi");
     c->label_gap_mm_x10 = 30; /* 3 mm default for TSPL GAP */
     c->raw_x_offset_mm_x10 = 0;

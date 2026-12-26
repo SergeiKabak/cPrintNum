@@ -304,7 +304,7 @@ Ensure-Cfg $cfg "paper" "43*25"
 Ensure-Cfg $cfg "rawTransport" "spooler"
 Ensure-Cfg $cfg "tsplFont" "raster"
 Ensure-Cfg $cfg "qrWithNumber" $true
-Ensure-Cfg $cfg "qrModulePx" 2
+Ensure-Cfg $cfg "qrModulePx" 3
 Ensure-Cfg $cfg "checker" $true
 Ensure-Cfg $cfg "outline" $true
 Ensure-Cfg $cfg "outlineMm" 5

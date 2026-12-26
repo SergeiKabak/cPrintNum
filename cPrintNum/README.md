@@ -184,7 +184,7 @@ extension/
 ├── example_files/           # CSS/JS-ассеты того дампа (в .gitignore)
 ├── node_modules/            # зависимости
 ├── wxt.config.ts            # filterEntrypoints, manifest, outDir, vite (preact alias)
-├── package.json             # v2.5.5, скрипты dev/build/compile/zip
+├── package.json             # v2.5.6, скрипты dev/build/compile/zip
 ├── package-lock.json        # npm (pnpm-lock.yaml удалён — один пакетный менеджер)
 ├── tsconfig.json            # strict, preact jsx, алиасы @ ~ @@ ~~
 ├── tailwind.config.js       # rem→px через postcss-rem-to-px (popup в px)
@@ -338,7 +338,7 @@ PrintNum-<версия>-windows.zip
 | `outlineMm` | number | `5` | толщина обводки в **0.01 мм** (5 = 0.05 мм ≈ 1 px) — одинаковая для любого числа цифр |
 |  |  |  | ⚠️ единица изменилась: раньше было 0.1 мм (5 = 0.5 мм), теперь 0.01 мм; значения 1–12 = 0.01–0.12 мм (при 203 dpi всё ≤0.125 мм рисуется 1 px) |
 | `qrWithNumber` | bool | **`true`** | печатать QR товара рядом с номером ячейки (без точки) |
-| `qrModulePx` | number | **`2` (TSPL) / `3` (GDI Win7)** | размер модуля QR в px: 2 — компактный QR в TSPL (больше места номеру), 3 = 0.375 мм при 203 dpi (−44% чёрных точек QR); `4` — прежний вид; `0` — старый авто-подбор; диапазон 0..8 |
+| `qrModulePx` | number | **`3`** | размер модуля QR в px: 3 = 0.375 мм при 203 dpi (−44% чёрных точек QR); `4` — прежний вид; `0` — старый авто-подбор; диапазон 0..8 |
 | `printerMode` | string | `"gdi"` | `"gdi"` — печать через драйвер Windows; `"escpos"` — raw ESC/POS без настроек драйвера |
 | `labelGapMm` | number (0.1 мм) | `30` | зазор между этикетками (die-cut), 30 = 3 мм; только `escpos` |
 | `rawXOffsetMm` | number (0.1 мм) | `0` | сдвиг картинки вправо внутри ленты; только `escpos` |
@@ -746,7 +746,7 @@ bind/listen/WSAStartup пишутся в лог и завершают проце
 `POST /print-barcode` повторяет прежний макет `draw_qr_label_core`: два
 одинаковых QR слева и справа, между ними текст в две строки (последние 4
 символа — жирным), поля 0.5 мм и зазор 0.125 мм, модуль QR — `qrModulePx`
-(по умолчанию 2 px в TSPL) с клампингом под этикетку.
+(по умолчанию 3 px) с клампингом под этикетку.
 Шрифт номера выбирается полем конфига `tsplFont`: `"raster"` (по умолчанию,
 текст рисуется в 1-bit растр холста) или встроенный шрифт TSPL `"1"`..`"8"`
 (например `"7"` — OCR-B 21×27 точек, передаётся командой
@@ -884,7 +884,7 @@ cat /tmp/label.tspl   # должно быть: SIZE 43 mm, 25 mm / GAP 3 mm, 0 m
 
 ### 4.1. Стек и версии
 
-`package.json` → `name: printnum`, `version: 2.5.5`, `type: module`.
+`package.json` → `name: printnum`, `version: 2.5.6`, `type: module`.
 
 | Компонент | Технология |
 |---|---|
@@ -1903,7 +1903,7 @@ Smoke-тестов API в CI нет: `wine` с i386-архитектурой н�
 не воспроизвести. Эти 27 проверок — локальные: `./wine-ctl.sh start &&
 ./wine-ctl.sh test`.
 
-Тег для релиза: `git tag v2.5.5 && git push origin v2.5.5` (workflow `Release` соберёт Windows/Linux/macOS-бинарники, расширение и архивы).
+Тег для релиза: `git tag v2.5.6 && git push origin v2.5.6` (workflow `Release` соберёт Windows/Linux/macOS-бинарники, расширение и архивы).
 
 ### Локальный минимум
 
