@@ -5,6 +5,10 @@ name: Pages
 #   https://sergeikabak.github.io/cPrintNum/install.html — установка
 #   https://sergeikabak.github.io/cPrintNum/privacy.html — политика (для магазинов)
 #
+# Деплоится весь каталог docs/ (upload-pages-artifact path: docs), включая
+# latest.json (версия/ссылки для проверки обновлений) и rules.json (правила
+# перехвата Ozon), которые читают расширение и служба.
+#
 # Один раз включить: Settings → Pages → Source: "GitHub Actions".
 
 on:

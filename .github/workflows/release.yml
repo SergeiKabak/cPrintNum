@@ -3,9 +3,15 @@ name: Release
 # Собираем всё на тег vX.Y.Z и сразу публикуем GitHub Release с файлами:
 #   PrintNum-<ver>-windows.zip (GDI-служба Win7 + расширение), printnum-extension-<ver>.zip,
 #   printnum-win7.exe, config.json, install.ps1, SHA256SUMS.txt,
-#   printnum-tspl-<ver>-windows.exe, printnum-tspl-<ver>-linux, printnum-tspl-<ver>-macos
+#   printnum-tspl-<ver>-windows.exe, printnum-tspl-<ver>-linux,
+#   printnum-tspl-<ver>-macos
 #
-#   git tag v2.5.0 && git push origin v2.5.0
+# macOS-джоба `macos` идёт с continue-on-error: если macOS-раннер недоступен
+# ИЛИ не успел до публикации (`publish` ждёт только `build`, гонка отмечена в
+# improvement-plan.md P2-1), бинарник printnum-tspl-<ver>-macos может отсутствовать
+# в релизе; publish тогда публикует остальные файлы и пересчитывает SHA256SUMS.txt без него.
+#
+#   git tag vX.Y.Z && git push origin vX.Y.Z
 on:
   push:
     tags: ["v*"]

@@ -33,41 +33,66 @@
 <body>
 <main>
 <h1>Политика конфиденциальности — PrintNum</h1>
-<p class='muted'>Действует для расширения «PrintNum — печать этикеток для ПВЗ» (Microsoft Edge</p>
-<p>Add-ons / Chrome Web Store) и локальной службы <code>printnum-win7.exe</code>._</p>
+<p class="muted">Действует для расширения «PrintNum — печать этикеток для ПВЗ» (Microsoft Edge
+   Add-ons / Chrome Web Store) и локальной службы PrintNum на этом компьютере
+   (Windows: <code>printnum-win7.exe</code> и TSPL-сборка <code>printnum-tspl-*-windows.exe</code>;
+   macOS: <code>printnum-mac</code>; Linux: <code>printnum-linux</code>).</p>
 <h2>1. Кто и что делает</h2>
-<p>PrintNum — инструмент для сотрудников пунктов выдачи заказов Ozon. Расширение</p>
-<p>читает открытую страницу <code>turbo-pvz.ozon.ru</code> (номера ячеек, штрихкоды, данные</p>
-<p>сессии выдачи) и отправляет их <b>локальной службе</b> на этом же компьютере</p>
-<p>(<code>http://127.0.0.1:5000</code>), которая печатает этикетку на подключённом принтере</p>
-<p>этикеток.</p>
+<p>PrintNum — инструмент для сотрудников пунктов выдачи заказов Ozon. Расширение
+   читает открытую страницу <code>turbo-pvz.ozon.ru</code> (номера ячеек, штрихкоды, данные
+   сессии выдачи) и отправляет их <b>локальной службе</b> на этом же компьютере
+   (<code>http://127.0.0.1:5000</code>), которая печатает этикетку на подключённом принтере
+   этикеток. Служба поставляется в двух вариантах: GDI/ESC-POS (только Windows)
+   и кроссплатформенный TSPL (Windows/macOS/Linux).</p>
 <h2>2. Какие данные обрабатываются</h2>
 <table>
 <thead><tr><th>Данные</th><th>Зачем</th><th>Куда уходит</th></tr></thead>
 <tbody>
-<tr><td>Номер ячейки / адрес</td><td>текст на этикетке</td><td>только в `127.0.0.1`</td></tr>
-<tr><td>Штрихкод / номер отправления</td><td>QR-код, проверка должника</td><td>только в `127.0.0.1`</td></tr>
-<tr><td>`clientId` и имя клиента (сессия выдачи)</td><td>предупреждение о неоплаченном заказе</td><td>хранится в браузере, наружу не уходит</td></tr>
-<tr><td>Настройки печати</td><td>чтобы не вводить заново</td><td>`chrome.storage.local`</td></tr>
+<tr><td>Номер ячейки / адрес</td><td>текст на этикетке</td><td>только в <code>127.0.0.1</code></td></tr>
+<tr><td>Штрихкод / номер отправления</td><td>QR-код, проверка должника</td><td>только в <code>127.0.0.1</code></td></tr>
+<tr><td><code>clientId</code> и имя клиента (сессия выдачи)</td><td>предупреждение о неоплаченном заказе</td><td>хранится в браузере, наружу не уходит</td></tr>
+<tr><td>Настройки печати</td><td>чтобы не вводить заново</td><td><code>chrome.storage.local</code></td></tr>
+<tr><td>Настройки службы (принтер, бумага, <code>previewDir</code>)</td><td>печать и предпросмотр</td><td>локальный <code>config.json</code> (<code>%APPDATA%\PrintNum</code>, <code>~/Library/Application Support/PrintNum</code>, <code>~/.config/PrintNum</code>)</td></tr>
 </tbody></table>
 <h2>3. Чего расширение НЕ делает</h2>
-<ul><li>не собирает статистику, не отправляет телеметрию;</li><li>не передаёт данные на сторонние серверы (единственный внешний адрес —</li></ul>
-<p>сам Ozon, страница которого уже открыта);</p>
-<ul><li>не читает другие сайты (доступ ограничен <code>turbo-pvz.ozon.ru</code>);</li><li>не запрашивает пароли, номера карт, cookies других сайтов;</li><li>не содержит удалённо загружаемого кода.</li></ul>
-<h2>4. Хранение и удаление</h2>
-<p>Все данные лежат локально: список должников и настройки — в хранилище</p>
-<p>расширения; файлы предпросмотра — в папке пользователя. Удаление расширения</p>
-<p>или очистка его данных удаляет всё безвозвратно. Экспорт/импорт списка</p>
-<p>должников в JSON делается вручную, файл остаётся у пользователя.</p>
-<h2>5. Передача третьим лицам</h2>
+<ul>
+  <li>не собирает статистику, не отправляет телеметрию;</li>
+  <li>не передаёт пользовательские данные на сторонние серверы (все внешние
+      обращения — только за статическими файлами и архивом обновления, см. §4);</li>
+  <li>не читает другие сайты (доступ ограничен <code>turbo-pvz.ozon.ru</code>);</li>
+  <li>не запрашивает пароли, номера карт, cookies других сайтов;</li>
+  <li>не содержит удалённо загружаемого кода.</li>
+</ul>
+<h2>4. Внешние сетевые обращения</h2>
+<p>Данные пользователя (номера ячеек, штрихкоды, <code>clientId</code>, имена клиентов,
+   список должников) наружу не передаются. Внешние обращения ограничены
+   следующим:</p>
+<table>
+<thead><tr><th>Кто</th><th>Куда</th><th>Зачем</th><th>Что передаётся</th></tr></thead>
+<tbody>
+<tr><td>Расширение</td><td><code>https://turbo-pvz.ozon.ru/*</code></td><td>работа на странице ПВЗ Ozon</td><td>запросы страницы Ozon</td></tr>
+<tr><td>Расширение</td><td><code>https://sergeikabak.github.io/*</code></td><td>статические <code>latest.json</code> (проверка новой версии расширения) и <code>rules.json</code> (правила перехвата ответов Ozon)</td><td>ничего, только GET статического JSON</td></tr>
+<tr><td>Локальная служба (только при <code>POST /update/extension</code>)</td><td><code>https://github.com/SergeiKabak/cPrintNum/releases/...</code></td><td>скачивание архива <code>printnum-extension-&lt;ver&gt;.zip</code> по кнопке «Обновить автоматически»</td><td>ничего, только GET архива</td></tr>
+</tbody></table>
+<p>Статические JSON <code>latest.json</code> и <code>rules.json</code> не содержат и не собирают
+   пользовательские данные.</p>
+<h2>5. Хранение и удаление</h2>
+<p>Все данные лежат локально: список должников и настройки — в хранилище
+   расширения; настройки службы — в локальном <code>config.json</code>; файлы
+   предпросмотра — в папке пользователя. Удаление расширения или очистка его
+   данных удаляет всё безвозвратно. Экспорт/импорт списка должников в JSON
+   делается вручную, файл остаётся у пользователя.</p>
+<h2>6. Передача третьим лицам</h2>
 <p>Не передаём. Исключений нет.</p>
-<h2>6. Дети</h2>
+<h2>7. Дети</h2>
 <p>Расширение — рабочий инструмент оператора ПВЗ, не предназначено для детей.</p>
-<h2>7. Изменения</h2>
-<p>Актуальная версия политики — в репозитории</p>
-<p><a href="https://github.com/SergeiKabak/cPrintNum">https://github.com/SergeiKabak/cPrintNum</a> (файл <code>cPrintNum/docs/privacy.md</code>).</p>
-<p>Публикуемая версия: <a href="https://sergeikabak.github.io/cPrintNum/privacy.html">sergeikabak.github.io/cPrintNum/privacy.html</a>.</p>
-<h2>8. Контакты</h2>
+<h2>8. Изменения</h2>
+<p>Актуальная версия политики — в репозитории
+   <a href="https://github.com/SergeiKabak/cPrintNum">https://github.com/SergeiKabak/cPrintNum</a>
+   (файл <code>cPrintNum/docs/privacy.md</code>).
+   Публикуемая версия: <a href="https://sergeikabak.github.io/cPrintNum/privacy.html">sergeikabak.github.io/cPrintNum/privacy.html</a>
+   (<code>docs/privacy.html</code>).</p>
+<h2>9. Контакты</h2>
 <p>GitHub Issues: <a href="https://github.com/SergeiKabak/cPrintNum/issues">https://github.com/SergeiKabak/cPrintNum/issues</a></p>
 </main>
 </body>

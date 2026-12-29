@@ -7,7 +7,9 @@
 - `npm run pack:store` → `cPrintNum/dist/store/printnum-<версия>.zip`
   (`manifest.json` в корне архива, без sourcemap, ~90 КБ);
 - `dist/store/store-logo-300.png` — логотип 300×300 для карточки;
-- политика конфиденциальности: `docs/privacy.md`.
+- политика конфиденциальности: исходник — `cPrintNum/docs/privacy.md`,
+  публикуемая страница — `docs/privacy.html`
+  (https://sergeikabak.github.io/cPrintNum/privacy.html).
 
 ## 1. Аккаунт партнёра
 
@@ -40,7 +42,7 @@ PrintNum — печать этикеток для ПВЗ
 ### Краткое описание (≤132 символов)
 
 ```
-Печать ячеек и этикеток с QR для ПВЗ Ozon: автопечать, проверка должников. Нужна локальная служба PrintNum (Windows).
+Печать ячеек и этикеток с QR для ПВЗ Ozon: автопечать, проверка должников. Нужна локальная служба PrintNum (Windows/macOS/Linux).
 ```
 
 ### Подробное описание (RU)
@@ -56,18 +58,24 @@ QR-кодом отправления на обычном принтере эти
 • QR берётся из ответа Ozon, поэтому никогда не перепутается с чужим.
 • Список должников: если клиент не оплатил заказ, при выдаче появляется
   красное предупреждение и кнопка выдачи блокируется.
-• Предпросмотр: можно сохранять этикетки в BMP вместо печати.
+• Предпросмотр: можно сохранять этикетки в BMP (GDI) или PBM (TSPL) вместо
+  печати.
 • Горячая клавиша Ctrl+O — включить/выключить автопечать.
 
 Как устроено
-Расширение не печатает само: оно передаёт данные маленькой службе
-printnum-win7.exe на этом же компьютере (127.0.0.1:5000), а та печатает на
-принтере через драйвер Windows. Служба бесплатная, лежит в релизах:
+Расширение не печатает само: оно передаёт данные маленькой службе PrintNum
+на этом же компьютере (127.0.0.1:5000). Служба бесплатная, лежит в релизах:
 https://github.com/SergeiKabak/cPrintNum/releases
+• Windows: printnum-win7.exe — GDI-печать через драйвер Windows, либо
+  TSPL-сборка (printnum-tspl-*-windows.exe).
+• macOS 12+ и Linux x86_64: кроссплатформенная TSPL-сборка
+  (printnum-tspl-*-macos / printnum-tspl-*-linux; печать через USB/CUPS/libusb).
 
 Требования
-• Windows 7 SP1 и новее (x64).
-• Принтер этикеток, установленный в Windows.
+• Windows 7 SP1 и новее (x64) — GDI-служба или TSPL-сборка.
+• macOS 12+ / Linux x86_64 — TSPL-сборка (нужен принтер с поддержкой TSPL).
+• Принтер этикеток: для GDI — установленный в Windows драйвер; для TSPL —
+  через спулер/USB, CUPS или libusb.
 • Ozon: turbo-pvz.ozon.ru (вкладка ПВЗ).
 
 Приватность
@@ -88,12 +96,13 @@ code on a thermal label printer.
 • QR is taken from the Ozon API response, so it always matches the parcel.
 • Unpaid-client (debtor) list: shows a red warning and blocks the handover
   button for debtors.
-• Preview mode writes BMP files instead of printing.
+• Preview mode writes BMP (GDI) or PBM (TSPL) files instead of printing.
 • Ctrl+O toggles auto-print.
 
-The extension talks only to a local helper service (printnum-win7.exe,
-127.0.0.1:5000) that prints through the Windows driver. No data is collected or
-sent anywhere else.
+The extension talks only to a local helper service (PrintNum, 127.0.0.1:5000):
+printnum-win7.exe on Windows (GDI driver or TSPL build) and a cross-platform
+TSPL build (printnum-mac / printnum-linux) for macOS/Linux. No data is
+collected or sent anywhere else.
 ```
 
 ### Категория
@@ -108,8 +117,9 @@ sent anywhere else.
 
 ```
 Расширение — рабочий инструмент оператора ПВЗ Ozon. Оно НЕ печатает само:
-данные отправляются локальной службе printnum-win7.exe (Windows, слушает
-127.0.0.1:5000), которая печатает через драйвер Windows.
+данные отправляются локальной службе PrintNum (слушает 127.0.0.1:5000):
+Windows — printnum-win7.exe (GDI, драйвер Windows) или TSPL-сборка;
+macOS/Linux — кроссплатформенная TSPL-сборка.
 
 Без службы интерфейс расширения открывается и настройки сохраняются — можно
 проверить popup, вкладки, валидацию полей; запросы к 127.0.0.1 просто вернут
@@ -120,8 +130,10 @@ sent anywhere else.
 
 host_permissions:
 • https://turbo-pvz.ozon.ru/* — печать этикеток на странице выдачи Ozon;
-• http://127.0.0.1/* — локальная служба печати на компьютере пользователя
-  (единственный адрес, никакой внешней передачи данных нет).
+• http://127.0.0.1/* — локальная служба печати на компьютере пользователя;
+• https://sergeikabak.github.io/* — статические JSON latest.json (проверка
+  обновлений расширения) и rules.json (правила перехвата ответов Ozon);
+  пользовательские данные туда не передаются.
 
 Разрешения: storage (настройки, список должников), scripting (инъекция
 pageHook в MAIN world страницы Ozon для чтения ответов API о штрихкодах).
@@ -146,8 +158,8 @@ pageHook в MAIN world страницы Ozon для чтения ответов 
 ## 6. Приватность и поддержка
 
 - Privacy policy URL: `https://sergeikabak.github.io/cPrintNum/privacy.html`
-  (включить GitHub Pages: Settings → Pages → Source: `main`, папка `/docs`,
-  затем положить `privacy.md` → `privacy.html` или включить Jekyll).
+  (публикуется workflow `.github/workflows/pages.yml` из `docs/`; исходник —
+  `cPrintNum/docs/privacy.md`, публикуемая страница — `docs/privacy.html`).
 - Support/contact: `https://github.com/SergeiKabak/cPrintNum/issues`.
 - Homepage: `https://github.com/SergeiKabak/cPrintNum`.
 
@@ -162,7 +174,7 @@ pageHook в MAIN world страницы Ozon для чтения ответов 
 
 ## 8. Обновления версии
 
-1. Поднять `version` в `package.json` (`2.1.0` → `2.1.1`).
+1. Поднять `version` в `package.json` (`2.6.0` → `2.6.1`).
 2. `npm run pack:store`.
 3. Dashboard → расширение → **Update** → загрузить новый zip →
    в «What's new» написать по-человечески:
@@ -179,6 +191,6 @@ pageHook в MAIN world страницы Ozon для чтения ответов 
 | «Не работает» | Notes for certification + описание «нужна локальная служба» |
 | Товарный знак в названии | мы убрали «Ozon» из имени; в описании — только как «ПВЗ Ozon» |
 | Нет политики конфиденциальности | ссылка на GitHub Pages (проверить, что открывается без логина) |
-| Лишние разрешения | у нас только `storage`, `scripting` и два хоста |
+| Лишние разрешения | у нас только `storage`, `scripting` и три хоста: `http://127.0.0.1/*`, `https://turbo-pvz.ozon.ru/*`, `https://sergeikabak.github.io/*` |
 | Удалённый код | нет: весь JS внутри архива, `eval` не используется |
 | Дубликат | не публиковать ту же версию повторно — поднимать `version` |

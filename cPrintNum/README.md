@@ -7,9 +7,14 @@
 
 **Что это:** два компонента, которые работают только вместе.
 
-1. **Сервер** — `printnum-win7.c` → `printnum-win7.exe`. Один файл, без CRT,
-   HTTP-сервер на `127.0.0.1:5000`, печать этикеток через Win32 GDI + Spooler.
-   Целевая ОС — **Windows 7 SP1 x64** (Win10/11 тоже работают).
+1. **Сервер** — две реализации с общим HTTP-контрактом на `127.0.0.1:5000`:
+   - **GDI/ESC-POS служба** — `printnum-win7.c` → `printnum-win7.exe`. Один файл,
+     без CRT, печать этикеток через Win32 GDI + Spooler или RAW ESC/POS.
+     Целевая ОС — **Windows 7 SP1 x64** (Win10/11 тоже работают).
+   - **TSPL-служба (кроссплатформенная)** — `src/` (`main.c`, `qr.c`, `canvas.c`,
+     `tspl.c`, `transport_{win,mac,linux}.c`) → `dist/printnum-win7.exe`,
+     `dist/printnum-mac`, `dist/printnum-linux`. Печать по TSPL (BITMAP/PRINT) через
+     спулер/CUPS/USB; см. §3.16–3.17 и [`docs/platform-matrix.md`](./docs/platform-matrix.md).
 2. **Клиент** — браузерное расширение Chromium (`extension/`, WXT + Preact + TS).
    Живёт на `https://turbo-pvz.ozon.ru/*`, ловит номера ячеек/полок и отправляет
    их в сервер по HTTP.
@@ -29,13 +34,16 @@ Ozon (turbo-pvz.ozon.ru)
                     background.js (service worker)
                               │  fetch http://127.0.0.1:5000/...
                               ▼
-   printnum-win7.exe  ── GDI/Spooler ──► принтер этикеток 43×25 мм
+   GDI-служба (Windows)       ── GDI/Spooler ──► принтер этикеток 43×25 мм
+   TSPL-служба (Win/macOS/Linux) ── spooler/CUPS/USB ──► принтер этикеток
 ```
 
 ---
 
-> 📋 Текущий статус, план на 2.2.0 и бэклог — в
-> [`docs/status-and-roadmap.md`](./docs/status-and-roadmap.md).
+> 📋 Текущий статус и план (2.6.0), бэклог и известные проблемы — в
+> [`docs/status-and-roadmap.md`](./docs/status-and-roadmap.md). Матрица платформ —
+> [`docs/platform-matrix.md`](./docs/platform-matrix.md), правила разработки и
+> обязательные проверки — [`docs/development-rules.md`](./docs/development-rules.md).
 
 ## Содержание
 
@@ -54,13 +62,13 @@ Ozon (turbo-pvz.ozon.ru)
 
 ## 1. Быстрый старт
 
-### 1.1. Пользователь (Windows 7/10/11)
+### 1.1. Пользователь Windows (GDI)
 
 1. Распаковать `dist/PrintNum-<версия>-windows.zip` в любую папку, например
    `C:\PrintNum\`. Внутри папка `PrintNum/`: **расширение** в `extension/`
    (`manifest.json`, `background.js`, `content-scripts/`, `chunks/`, `assets/`,
    `icon/`), **приложение** рядом (`printnum-win7.exe`,
-   `config.json`, `install.ps1`, `README.txt`).
+   `config.json`, `install.ps1`, `update-extension.ps1`, `README.txt`).
 2. Запустить `printnum-win7.exe` — сразу служба (режим по умолчанию, флаг
    `--service` не обязателен): HTTP-сервер `127.0.0.1:5000`, без окон и
    консоли. Графического интерфейса нет. Лог: `%APPDATA%\PrintNum\log.txt`.
@@ -74,21 +82,60 @@ Ozon (turbo-pvz.ozon.ru)
    включены по умолчанию — при необходимости выключаются там же.
 5. В драйвере принтера **вручную задать тот же размер бумаги**, иначе этикетка
    печатается пустой/смещённой.
-6. При первом запросе браузер может спросить разрешение на доступ к локальной
-   сети (`localhost`/`127.0.0.1`) — разрешить.
+6. Если браузер всё же спросит разрешение на доступ к локальной сети
+   (адрес `127.0.0.1`) — разрешить. В `host_permissions` манифеста указан
+   `http://127.0.0.1/*` (см. §4.2), в Chrome 109+ это штатный доступ без промпта;
+   `localhost` в манифесте намеренно нет (на macOS его занимает AirPlay).
 
-### 1.2. Разработчик (macOS/Linux, кросс-компиляция)
+### 1.2. Пользователь macOS/Linux (TSPL)
+
+1. Взять `printnum-tspl-<версия>-macos` / `printnum-tspl-<версия>-linux` из
+   Releases или собрать: `./build_mac.sh` (Xcode CLT) / `./build_linux.sh`
+   (gcc + `libusb-1.0-0-dev`). Для доступа к USB на Linux без root нужно
+   udev-правило (`SUBSYSTEM=="usb", ATTRS{bInterfaceClass}=="07", TAG+="uaccess"`).
+2. Запустить бинарник — служба на `127.0.0.1:5000` (флаг `--service` не
+   обязателен). Проверка: `curl -s http://127.0.0.1:5000/`. Лог —
+   `<каталог конфига>/log.txt`.
+3. Выбрать принтер: `./dist/printnum-mac --list-printers` (или
+   `./dist/printnum-linux --list-printers`) → `printer` в popup или
+   `POST /config {"printer":"...","paper":"43*25"}`. На macOS принтер может
+   быть CUPS-очередью (`cups:…`) или USB-устройством (`usb:…`), см. §3.17.
+4. Загрузить то же расширение (`printnum-extension-<версия>.zip`).
+5. Автозагрузка: `POST /service/install` — на macOS LaunchAgent
+   (`~/Library/LaunchAgents/com.printnum.service.plist`, после входа
+   пользователя); на Linux — заглушка (`{"ok": true}`, ничего не ставит,
+   см. §3.16). Автообновление расширения `POST /update/extension` работает на
+   macOS и Linux.
+6. Проверка без принтера: `--tspl-dump <text> <qr|-> out.tspl`,
+   `--pbm <text> <qr|-> out.pbm`, `previewDir` → PBM.
+7. Конфиг: macOS `~/Library/Application Support/PrintNum`, Linux
+   `~/.config/PrintNum`; переопределяется `PRINTNUM_CONFIG_DIR`.
+
+### 1.3. Разработчик (сборка под все ОС)
 
 ```bash
-# сервер
+# сервер GDI (Windows 7 x64, кросс-компиляция)
 brew install mingw-w64
 ./build.sh                      # exe + сборка расширения + dist/*.zip
 SKIP_EXTENSION=1 ./build.sh     # только exe (если нет Node.js)
 
-# живой прогон службы под Wine
+# живой прогон GDI-службы под Wine
 ./wine-ctl.sh start             # сборка (если нужно) + запуск в фоне
 ./wine-ctl.sh test              # smoke-тест всех эндпоинтов (27 проверок)
 ./wine-ctl.sh logs | stop | reset | restart
+
+# сервер TSPL (нативно под текущую ОС)
+./build_mac.sh                  # macOS → dist/printnum-mac
+./build_linux.sh                # Linux (libusb-1.0-0-dev) → dist/printnum-linux
+CC=x86_64-w64-mingw32-gcc ./build_win.sh   # Windows → dist/printnum-win7.exe
+
+# TSPL: юнит-тест ядра + smoke CLI/HTTP (Linux/macOS)
+gcc -O2 -Wall -Wextra -Werror -Isrc src/qr.c src/canvas.c src/tspl.c tests/test_core.c -o /tmp/test_core && /tmp/test_core
+sh tests/smoke_tspl.sh
+
+# CLI без принтера
+./dist/printnum-mac --tspl-dump "163-1" "ii19382868529" out.tspl
+./dist/printnum-mac --pbm "163-1" "ii19382868529" out.pbm
 
 # клиент
 cd extension
@@ -103,24 +150,39 @@ npm run zip                     # output/chrome-mv3.zip
 порт из `VITE_PRINTNUM_PORT` **на этапе сборки** (`.env`, по умолчанию 5000).
 Если менять порт — менять в двух местах и пересобирать расширение.
 
+Обязательный минимум проверок перед PR и правила добавления функционала — в
+[`docs/development-rules.md`](./docs/development-rules.md).
+
 ---
 
 ## 2. Карта репозитория
 
 ```
 cPrintNum/
-├── printnum-win7.c          # ВЕСЬ сервер: HTTP, конфиг, GDI-печать, QR (~2900 строк)
-├── build.sh                 # кросс-сборка exe + сборка расширения + единый zip
-├── wine-ctl.sh              # запуск/остановка/логи/smoke-тест службы под Wine
+├── printnum-win7.c          # GDI/ESC-POS служба (Windows): HTTP, конфиг, GDI+RAW-печать, QR (5153 строки)
+├── src/                     # кроссплатформенный TSPL-движок (см. §3.16)
+│   ├── main.c
+│   ├── qr.c / qr.h
+│   ├── canvas.c / canvas.h
+│   ├── tspl.c / tspl.h
+│   └── transport.h + transport_{win,mac,linux}.c
+├── build.sh                 # GDI exe (MinGW) + сборка расширения + единый zip
+├── build_win.sh             # Windows TSPL exe → dist/printnum-win7.exe
+├── build_mac.sh             # macOS TSPL → dist/printnum-mac
+├── build_linux.sh           # Linux TSPL (libusb) → dist/printnum-linux
+├── wine-ctl.sh              # запуск/остановка/логи/smoke-тест GDI-службы под Wine
+├── tests/                   # test_core.c, test_transport_stub.c, smoke_tspl.sh
+├── scripts/                 # install.ps1, update-extension.ps1, release.sh
 ├── config.json              # рабочий конфиг для сборки (копируется в dist/)
-├── dist/                    # 2 exe + config.json + PrintNum-<ver>-windows.zip
-│                            # (единый архив: PrintNum/extension + exe + config + install.ps1)
-│                            # release/ — тот же архив + extension-only zip + SHA256SUMS
-├── printnum-win7.exe        # артефакт сборки: служба (подсистема Windows)
+├── dist/                    # printnum-win7.exe (GDI и TSPL) + config.json + PrintNum-<ver>-windows.zip
+│                            # + printnum-mac/printnum-linux (после build_*);
+│                            # release/ — тот же архив + extension-only zip + update-extension.ps1 + SHA256SUMS
+├── printnum-win7.exe        # артефакт сборки GDI: служба (подсистема Windows)
 ├── (демо-BMP не хранятся в репозитории: генерируются через --demo-*)
 ├── (compile_commands.json в .gitignore — при необходимости генерируется
 │    локально через `compiledb make`; в репозитории его нет)
-├── docs/                    # статус/роадмап, политика, тексты для магазинов,
+├── docs/                    # features.md, status-and-roadmap.md, development-rules.md,
+│                            # platform-matrix.md, privacy.md, edge-store-listing.md,
 │                            # заметки по API Ozon (ozon-api-notes.txt)
 ├── .cache/clangd/index/     # локальный кэш clangd — не трогать, не коммитить
 ├── .DS_Store                # мусор macOS
@@ -147,7 +209,7 @@ extension/
 │   │   └── popup/                   # окно расширения
 │   │       ├── index.html           # точка входа popup (link на ~/assets/main.css)
 │   │       ├── main.tsx             # render(<App/>, #root)
-│   │       ├── App.tsx              # порядок панелей: статус, настройки, автопечать, QR
+│   │       ├── App.tsx              # 7 компонентов: UpdateBanner, StatusPrinting, PrintSettingsPanel, AutoPrintPanel, RulesPanel, DebtorsPanel, BarcodeGenerator
 │   │       ├── statusPrinting.tsx   # GET / → «Печать активна/не активна»
 │   │       ├── PrintSettingsPanel.tsx # GET/POST /config, /papers, /listPrinters, /service*
 │   │       ├── AutoPrintPanel.tsx   # режим автопечати в chrome.storage (autoPrint)
@@ -167,6 +229,8 @@ extension/
 │   │   ├── constants.ts         # SELECTORS (3 шт.), regex ячейки/ШК, путь приёмки
 │   │   ├── qrLabel.ts           # SVG-превью QR-этикетки (геометрия как в C)
 │   │   ├── observer.ts          # подписка на смену URL + observe(document.body)
+│   │   ├── giveoutGuard.ts      # блокировка кнопок выдачи должнику (disabled + перехват клика)
+│   │   ├── updateCheck.ts       # проверка latest.json, версии, баннер обновления
 │   │   └── scannerSimulator.ts  # dev-эмулятор сканера (в prod вырезается)
 │   ├── components/preact/button.tsx # единственный UI-компонент (кнопка)
 │   ├── hooks/useStorageValue.ts # одиночное значение в chrome.storage (AutoPrintPanel)
@@ -194,16 +258,17 @@ extension/
 └── README.md                # после объединения — короткая ссылка на этот файл
 ```
 
-Всего в `src/` — 28 файлов; всё, что не достижимо из пяти
+Всего в `extension/src/` — 35 файлов; всё, что не достижимо из семи
 `INCLUDED_ENTRYPOINTS`, удалено (см. §4.14 и §9).
 
 ### 2.2. Состояние git
 
-- Git-корень проекта — `/Users/rayan/development/PrintNum` (родительская папка).
-- `cPrintNum/` закоммичен (`f0ba5e9 Move project to cPrintNum and merge docs…`);
-  старые пути (`src-printnum/`, `extension/`, `docs/`, `amvera/`, `dist-*`)
+- Git-корень — родительская папка репозитория (`ghrel/`), проект целиком в
+  `cPrintNum/`.
+- Старые пути (`src-printnum/`, `extension/`, `docs/`, `amvera/`, `dist-*`)
   удалены из дерева, но доступны в истории.
 - `.gitignore` родителя игнорирует `*.exe`, `node_modules`, `dist`, `.env`.
+- Текущая версия — **2.6.0** (`extension/package.json`, `docs/latest.json`, тег `v2.6.0`).
 
 ---
 
@@ -211,7 +276,7 @@ extension/
 
 ### 3.1. Сборка
 
-`build.sh` собирает два exe из одного исходника:
+`build.sh` собирает один exe из одного исходника:
 
 | Артефакт | Флаги | Назначение |
 |---|---|---|
@@ -220,7 +285,7 @@ extension/
 Общие флаги:
 
 ```bash
-x86_64-w64-mingw32-gcc -municode -Os -s -Wall -static \
+x86_64-w64-mingw32-gcc -municode -O2 -s -Wall -static \
   -nostdlib -e wWinMain -ffreestanding -fno-builtin \
   -ffunction-sections -Wl,--gc-sections \
   printnum-win7.c -o printnum-win7.exe \
@@ -239,20 +304,20 @@ PrintNum-<версия>-windows.zip
     │   ├── background.js
     │   └── content-scripts/  chunks/  assets/  icon/
     ├── printnum-win7.exe  ← служба
-    ├── printnum-win7.exe
     ├── config.json
     ├── install.ps1        ← автоустановка
+    ├── update-extension.ps1  ← автообновление расширения (вызывается службой)
     └── README.txt
 ```
 
 `scripts/release.sh` ничего не переупаковывает: копирует этот архив в
-`dist/release/`, добавляет `extension`-only zip, exe по отдельности и
-`SHA256SUMS.txt`.
+`dist/release/`, добавляет `extension`-only zip, exe по отдельности,
+`install.ps1`/`update-extension.ps1` и `SHA256SUMS.txt`.
 
 Почему так: распаковал один раз — запускаешь exe и **эту же папку** грузишь
 как unpacked extension (`chrome://extensions` → «Загрузить распакованное»).
-Отдельного zip-а расширения больше нет (`PrintNum-extension-chrome.zip`
-удаляется из `dist/`, если остался от прошлых сборок).
+`build.sh` делает только единый архив; отдельный `printnum-extension-<ver>.zip`
+собирает `scripts/release.sh` (см. §4.18).
 
 > `extension/output/chrome-mv3` — это и есть **папка готового расширения**
 > (production-сборка WXT). Её содержимое `build.sh` кладёт в корень архива.
@@ -290,18 +355,28 @@ PrintNum-<версия>-windows.zip
 | Строки | Секция |
 |---|---|
 | 1–44 | шапка: контракт API, пути, команда сборки; `DEFAULT_PORT 5000`, `MAX_PAPERS 16`, `JSON_MAX 8192`, `BODY_MAX 4096` |
-| 45–132 | мини-утилиты wide-строк, UTF-8↔UTF-16, JSON-escape |
-| 133–454 | `Config`, дефолты, `%APPDATA%\PrintNum`, лог, мини-JSON (чтение/запись), `cfg_load/save`, `cfg_to_api_json` (+`features`) |
-| 455–513 | принтеры: `list_printers` (EnumPrinters L4), `status_printer` (GetPrinter L2 + флаги) |
-| 514–590 | автозагрузка: `Startup\PrintNum.cmd`, `spawn_detached_service` (`--service`, `CREATE_NO_WINDOW`) |
-| 591–704 | бизнес-логика этикетки: `prepare_label_data` (полка, hybrid/expand, header, точка/подчёркивание) |
-| 705–1023 | GDI: шрифты, `calc_sizes`, `draw_header`, `draw_main_text`, `apply_checker_with_outline`, `draw_label`, `print_text` |
-| 1024–1408 | HTTP: `send_response` (CORS), `read_request`, `handle_request`, `run_server` |
-| 2170+ | QR-энкодер Nayuki qrcodegen (MIT, ECC Medium, v1–v10) + быстрый bitset-скоринг масок (v1–v3 u32, v4–v10 u64), GF(256)-таблицы |
-| 2283–2603 | комбинированная QR-этикетка: `pn_qr_encode`, `draw_qr`, `draw_qr_label_core`, `print_qr_label` |
-| 2604–2746 | демо-рендер в BMP: `demo_render_bmp` (`--demo-file`), `demo_qr_label_render` (`--demo-qr`) |
-| 2747–2859 | `wWinMain`: разбор argv, `PRINTNUM_DRY_RUN`, выбор режима |
-| 2860–2894 | мини-CRT (`strlen/strcmp/memcpy/memset`) |
+| 45–236 | мини-утилиты wide-строк, UTF-8↔UTF-16, JSON-escape, `Config` |
+| 237–367 | `cfg_defaults`, `app_dir`/`cfg_path` (`%APPDATA%\PrintNum`), файлы, `log_line` |
+| 368–767 | мини-JSON (`json_key/str/bool/long/papers`), `cfg_load/save`, `cfg_to_json`, `cfg_to_api_json` (+`features`), `cfg_apply_json` |
+| 768–855 | принтеры: `list_printers` (EnumPrinters L4), `status_printer` (GetPrinter L2 + флаги), `printer_online_cached` |
+| 856–999 | автозагрузка: старый `Startup\PrintNum.cmd`, `schtasks.exe` (`autostart_task_exists`, `install_autostart`, `uninstall_autostart`), `spawn_detached_service` (`--service`, `CREATE_NO_WINDOW`) |
+| 1000–1122 | автообновление расширения: `update_version_valid`, `update_url_valid`, `find_update_script`, `run_update_script` → `update-extension.ps1` |
+| 1123–1227 | бизнес-логика этикетки: `is_all_digits`, `is_shelf_text`, `is_kgt`, `prepare_label_data` (полка, hybrid/expand, header, точка/подчёркивание) |
+| 1228–1926 | GDI: шрифты, `calc_sizes`, `LabelSurface`, `draw_header`, `measure_ink`, `draw_main_text`, `checker_fill`, `checker_cell_px`, `outline_pen_px`, `apply_checker_with_outline`, `draw_label`, `render_text_label` |
+| 1927–2007 | прототипы превью/QR + `preview_label` (`previewDir` → BMP) |
+| 2008–2106 | `print_text`, `print_qr_label`, `print_text_with_qr`, `raw_ready`, `print_raw` (прототипы/выбор пути печати) |
+| 2107–2267 | HTTP: `send_response` (CORS), `send_json`, `send_text`, `read_request` |
+| 2268–2575 | `handle_request`: роутинг (`/`, `/status-printer`, `/listPrinters`, `/papers`, `/config`, `/service`, `/print-number`, `/print-barcode`, `/update/extension`, `/service/install\|uninstall`) |
+| 2576–2669 | `run_server` (bind/accept) |
+| 2670–3899 | QR-энкодер Nayuki qrcodegen (MIT, ECC Medium, v1–v10) + bitset-скоринг масок (v1–v3 u32, v4–v10 u64), GF(256)-таблицы |
+| 3900–4184 | `pn_qr_encode`, `draw_qr`, `draw_qr_label_core` |
+| 4185–4295 | `demo_qr_label_render`, `print_qr_label` |
+| 4296–4420 | `draw_number_qr_core` — комбинированная QR-этикетка |
+| 4421–4789 | `print_text_with_qr` |
+| 4790–4905 | `print_raw` — RAW ESC/POS (спулер `spooler` / TCP `tcp`) |
+| 4906–4938 | `demo_render_bmp` (`--demo-file`) |
+| 4939–5127 | `wWinMain`: разбор argv, `PRINTNUM_DRY_RUN`, выбор режима |
+| 5128–5153 | мини-CRT (`strlen/strcmp/memcpy/memset`) |
 
 ### 3.4. Зависимости (только системные DLL Win7 SP1)
 
@@ -324,7 +399,7 @@ PrintNum-<версия>-windows.zip
 | Ключ | Тип | Дефолт в коде | Смысл |
 |---|---|---|---|
 | `printer` | string | `""` | имя принтера Windows; пусто → печать невозможна (503 `no printer`) |
-| `previewDir` | string | `""` | папка для BMP вместо печати; недоступный путь → `500 preview failed` (до 2.2.7 отвечало `200 OK` молча) |
+| `previewDir` | string | `""` | папка для BMP вместо печати (TSPL-служба — PBM); недоступный путь → `500 preview failed` (до 2.2.7 отвечало `200 OK` молча); для разработки — `cPrintNum/preview` (в `.gitignore`) |
 | `paper` | string | `"43*25"` | размер этикетки в мм, формат `Ш*В` |
 | `idNum` | bool | `false` | показывать «хвост» после дефиса (`163-1` → мелкое `-1`) |
 | `endLine` | bool | `false` | `true` — подчёркивание; `false` — точка в конце |
@@ -346,14 +421,15 @@ PrintNum-<версия>-windows.zip
 | `rawHost` | string | `""` | IP принтера для `rawTransport:"tcp"` |
 | `rawPort` | number | `9100` | TCP-порт raw-печати |
 | `rawInitHex` | string | `""` | hex-байты после `ESC @` (сервисные команды модели, напр. калибровка) |
-| `previewDir` | string | `""` | папка превью: вместо печати сохранять `label_<текст>_<тики>.bmp` (принтер не нужен). Для разработки — `cPrintNum/preview` (в `.gitignore`) |
+| `tsplFont` | string | `"raster"` | только TSPL-служба: `"raster"` — текст растеризуется в 1-bit холст; `"1"`…`"8"` — встроенный шрифт TSPL (`"7"` — OCR-B 21×27, команда `TEXT` после `BITMAP`). GDI-служба ключ игнорирует; в popup не редактируется (только `POST /config`) |
 
 Дефолтный список `papers`: `43*25, 30*20, 40*30, 50*70, 58*40, 60*40, 75*120, 100*150`.
 
 Важно:
 
-- В репозитории `config.json` и `dist/config.json` содержат `checker: true`
-  (переопределяет дефолт кода `false`) — это просто рабочий конфиг сборки.
+- Дефолт `checker` в коде обеих служб — `true` (`printnum-win7.c:243`,
+  `src/main.c:480`); `config.json` и `dist/config.json` его повторяют — это
+  просто рабочий конфиг сборки.
 - `features` в файл **не пишется**: `cfg_to_json()` (диск) и
   `cfg_to_api_json()` (API) — разные функции.
 - Mini-JSON не полноценный: `json_key` ищет `"key"` и пропускает `:`, пробелы;
@@ -395,13 +471,14 @@ Access-Control-Allow-Headers: Content-Type
 |---|---|---|---|---|
 | GET | `/` | — | `200` `{"status": true}` | — |
 | GET | `/status-printer` | — | `200` `{"printerOnline": true\|false}` | — |
-| GET | `/listPrinters` | — | `200` `{"listPrinters":["..."]}` (до 8) | — |
+| GET | `/listPrinters` | — | `200` `{"listPrinters":["..."]}` (до 8; TSPL — до 16) | — |
 | GET | `/papers` | — | `200` `{"papers":["43*25",...]}` | — |
-| GET | `/config` | — | `200` полный конфиг + `"features":["shelf-dash","qr-number","qr-module-px"]` | — |
+| GET | `/config` | — | `200` полный конфиг + `"features"`: GDI — `["shelf-dash","qr-number","qr-module-px"]`; TSPL — +`"tspl-raw"`, `"tspl-font"` | — |
 | GET | `/service` | — | `200` `{"installed": true\|false}` | — |
 | POST | `/config` | частичный JSON-объект | `200` полный конфиг + `features` | `400` `{"error": "ожидается JSON-объект"}` |
-| POST | `/print-number` | `{"text":"163-1", "qr":"ii19382868529"}` (`qr` необязателен) | `200` `OK` (text/plain) | `400` `no text` / `not a cell number` / `empty` / `cell digits 1..4` / `non-ascii qr`; `503` `stopped` / `no printer` / `printer offline`; `500` `print failed` / `preview failed` |
-| POST | `/print-barcode` | `{"text":"ii19382868529"}` | `200` `OK` | `400` `no text` / `non-ascii`; `503` как выше; `500` `print failed` |
+| POST | `/print-number` | `{"text":"163-1", "qr":"ii19382868529"}` (`qr` необязателен) | `200` `OK` (text/plain) | `400` `no text` / `not a cell number` / `empty` / `cell digits 1..4` / `non-ascii qr`; `503` `stopped`; `500` `print failed` / `preview failed`. **Только GDI:** дополнительно `503` `no printer` / `printer offline` (проверка статуса принтера; TSPL-служба статус не опрашивает) |
+| POST | `/print` | как `/print-number` | `200` `OK` | только TSPL-служба (`src/main.c:2455`): алиас `/print-number`; GDI-служба → `404` |
+| POST | `/print-barcode` | `{"text":"ii19382868529"}` | `200` `OK` | `400` `no text` / `non-ascii`; `503` `stopped` (в GDI также `no printer` / `printer offline`); `500` `print failed` |
 | POST | `/service/install` | `{}` (тело не читается) | `200` `{"ok": true, "path": "..."}` | `500` `{"error":"ошибка установки"}` |
 | POST | `/service/uninstall` | `{}` | `200` `{"ok": true}` | `500` `{"error":"ошибка удаления"}` |
 | POST | `/update/extension` | `{"version":"2.6.0","url":"https://github.com/SergeiKabak/cPrintNum/releases/download/v2.6.0/printnum-extension-2.6.0.zip"}` (`url` необязателен) | `200` `{"ok": true, "version": "2.6.0"}` | `400` `bad version` / `bad url`; `500` `{"error":"..."}` |
@@ -415,9 +492,15 @@ Access-Control-Allow-Headers: Content-Type
 становилось вдвое больше.
 
 Если задан `previewDir`, `/print-number` и `/print-barcode` **не печатают**:
-этикетка рендерится тем же кодом в BMP в этой папке, ответ — `200 OK`.
-Принтер при этом не нужен и не проверяется — удобно тестировать всю цепочку
-«Ozon → расширение → HTTP → файл».
+этикетка рендерится тем же кодом в BMP (TSPL-служба — в PBM) в этой папке,
+ответ — `200 OK`. Принтер при этом не нужен и не проверяется — удобно
+тестировать всю цепочку «Ozon → расширение → HTTP → файл».
+
+На TSPL-службе есть отличия поведения (`src/main.c`): `/print` — алиас
+`/print-number`; `/update/extension` работает на macOS/Linux (нативный
+`curl` + `unzip`) и отдаёт `501 {"error": "not implemented"}` на Windows;
+`/service/install|uninstall` на Linux — заглушка `{"ok": true}`,
+`/service` → `{"installed": false}` (подробно — §3.16).
 
 Особенности реализации, о которых нужно знать:
 
@@ -425,8 +508,10 @@ Access-Control-Allow-Headers: Content-Type
   **всё остальное считается GET** (поэтому `PUT /config` даст `404`).
 - `Content-Type` не проверяется; тело читается после `\r\n\r\n` целиком.
 - Query-строка отбрасывается: `GET /config?x=1` работает как `GET /config`.
-- Лимиты: тело ≤ `BODY_MAX` (4096 wide-символов), буфер запроса 8192 байта,
-  JSON-документ ≤ 8192, путь ≤ 255, `papers` ≤ 16.
+- Лимиты GDI-службы (`printnum-win7.c`): тело ≤ `BODY_MAX` (4096
+  wide-символов), буфер запроса 8192 байта, JSON-документ ≤ `JSON_MAX 8192`,
+  путь ≤ 255, `papers` ≤ 16. В TSPL-службе (`src/main.c:67-72`) лимиты выше:
+  `JSON_CAP 32768`, `BODY_MAX 8192`, `HEADER_MAX 8192`, `MAX_PAPERS 16`.
 - Авторизации нет: любой локальный процесс может менять конфиг и печатать.
   Сервер слушает только loopback (`INADDR_LOOPBACK`), backlog 8.
 - `POST /config` применяет только валидные ключи, затем **сразу пишет файл**
@@ -700,11 +785,13 @@ bind/listen/WSAStartup пишутся в лог и завершают проце
 | Нет очистки очереди спулера | `SetPrinter(PURGE)` не вызывается (нужны права ADMINISTER) |
 | Нет аутентификации | доверять только loopback-периметру |
 
-### 3.16. Кроссплатформенная TSPL-служба (`src/`, `build_win.sh`, `build_mac.sh`)
+### 3.16. Кроссплатформенная TSPL-служба (`src/`, `build_win.sh`, `build_mac.sh`, `build_linux.sh`)
 
-В ветке `feat/tspl-crossplatform` появился отдельный кроссплатформенный движок
-печати на TSPL. Старая служба `printnum-win7.c` и старый `build.sh` оставлены
-без изменений для обратной совместимости Windows 7.
+Отдельный кроссплатформенный движок печати на TSPL живёт в `src/` с версии
+2.5.0 (раньше — ветка `feat/tspl-crossplatform`, уже в `main`). Старая служба
+`printnum-win7.c` и `build.sh` оставлены без изменений для обратной
+совместимости Windows 7. Матрица платформ — в
+[`docs/platform-matrix.md`](./docs/platform-matrix.md).
 
 **Состав (`cPrintNum/src/`):**
 
@@ -730,14 +817,17 @@ bind/listen/WSAStartup пишутся в лог и завершают проце
 `BITMAP 0,0,<stride>,<height>,1,<бинарные данные>` и хвост
 `\r\nPRINT <copies>,1\r\n`. Полярность TSPL обратная холсту: в `BITMAP`
 **0 = чёрный (прожиг)**, поэтому каждый байт данных холста инвертируется
-(`~byte`). Транспорт выбирается на этапе сборки (`transport_win.c` или
-`transport_mac.c`); для тестов на Linux/macOS используется `test_transport_stub.c`.
+(`~byte`). Транспорт выбирается на этапе сборки (`transport_win.c`,
+`transport_mac.c` или `transport_linux.c`); для тестов на Linux/macOS
+используется `test_transport_stub.c`.
 
 **API и конфиг.** Контракт HTTP API сохранён: `GET /`, `/config`, `/papers`,
 `/listPrinters`, `/status-printer`, `/service`; `POST /config`,
-`/print-number`, `/print-barcode`, `/service/install|uninstall`; `OPTIONS` →
-`204`. В `GET /config` и ответах `POST /config` есть
-`features: ["shelf-dash","qr-number","qr-module-px","tspl-raw"]`.
+`/print-number` (и алиас `/print`), `/print-barcode`, `/service/install|uninstall`,
+`/update/extension`; `OPTIONS` → `204`. В `GET /config` и ответах `POST /config`
+есть `features: ["shelf-dash","qr-number","qr-module-px","tspl-raw","tspl-font"]`
+(`src/main.c:628-629`). Лимиты выше GDI-службы: `JSON_CAP 32768`,
+`BODY_MAX 8192`, `HEADER_MAX 8192`, `MAX_PAPERS 16` (`src/main.c:67-72`).
 `previewDir` сохраняет предпросмотр в PBM (`label_<текст>_<тики>.pbm`).
 `POST /print-barcode` повторяет прежний макет `draw_qr_label_core`: два
 одинаковых QR слева и справа, между ними текст в две строки (последние 4
@@ -747,7 +837,8 @@ bind/listen/WSAStartup пишутся в лог и завершают проце
 текст рисуется в 1-bit растр холста) или встроенный шрифт TSPL `"1"`..`"8"`
 (например `"7"` — OCR-B 21×27 точек, передаётся командой
 `TEXT x,y,"7",0,xmul,ymul,"164-10"` после BITMAP; множители подбираются
-целыми под свободную область). В `features` добавлен `tspl-font`.
+целыми под свободную область). В `features` это отражено как `tspl-font`;
+в popup `tsplFont` не редактируется — задаётся через конфиг/`POST /config`.
 `previewDir` (PBM) при нативном шрифте показывает только растр QR — текст
 рисует прошивка принтера; для визуального превью OCR-B можно использовать
 внешний рендер шрифта.
@@ -763,12 +854,15 @@ bind/listen/WSAStartup пишутся в лог и завершают проце
 
 **CLI:**
 
+Имена бинарников: `dist/printnum-win7.exe` (Windows TSPL; GDI-служба с тем же
+именем лежит в корне `cPrintNum/`), `dist/printnum-mac`, `dist/printnum-linux`.
+
 | Команда | Поведение |
 |---|---|
-| `pn [--service]` | HTTP-сервер на `127.0.0.1:5000` |
-| `pn --tspl-dump <text> <qr|-> <out.tspl>` | сохранить готовый TSPL-поток в файл (без принтера) |
-| `pn --pbm <text> <qr|-> <out.pbm>` | сохранить этикетку в PBM (P4) |
-| `pn --list-printers` | список принтеров через выбранный транспорт |
+| `<бинарник> [--service]` | HTTP-сервер на `127.0.0.1:5000` |
+| `<бинарник> --tspl-dump <text> <qr\|-> <out.tspl>` | сохранить готовый TSPL-поток в файл (без принтера) |
+| `<бинарник> --pbm <text> <qr\|-> <out.pbm>` | сохранить этикетку в PBM (P4) |
+| `<бинарник> --list-printers` | список принтеров через выбранный транспорт |
 
 **Сборка и проверки.**
 
@@ -787,15 +881,17 @@ sh tests/smoke_tspl.sh
 
 **Автозагрузка и обновление:**
 
-- Windows: `POST /service/install` создаёт задачу Планировщика задач `PrintNum` (при запуске, fallback при входе); macOS: LaunchAgent `com.printnum.service` (`RunAtLoad`);
+- Windows: `POST /service/install` создаёт задачу Планировщика задач `PrintNum` (`ONSTART`, fallback `ONLOGON`; `src/main.c:2723-2770`);
+- macOS: `POST /service/install` создаёт LaunchAgent `~/Library/LaunchAgents/com.printnum.service.plist` (`RunAtLoad`, запуск только после входа пользователя; LaunchDaemon не реализован) (`src/main.c:2292-2355`);
+- Linux: `/service/install` — **заглушка** `200 {"ok": true}`, ничего не ставит; `GET /service` → `{"installed": false}`; `/service/uninstall` → `200 {"ok": true}` (`src/main.c:2420-2431, 2639-2673, 2674-2688`);
 - `GET /service` проверяет наличие задачи/plist, `POST /service/uninstall` удаляет;
-- `POST /update/extension` на macOS скачивает и атомарно заменяет файлы расширения (на Windows TSPL-сборке endpoint пока не реализован — используйте GDI-службу).
+- `POST /update/extension`: на macOS и Linux — нативно (`/usr/bin/curl` + `/usr/bin/unzip`, атомарная замена папки расширения с backup/rollback); на Windows TSPL-сборке — `501 {"error": "not implemented"}` (`src/main.c:2601-2638`) — там работает GDI-служба с `update-extension.ps1`.
 
 **Ограничения:**
-- **Физическая проверка на принтере IP-802BT ещё не проводилась**: проверены
-  только структура TSPL-потока, PBM-предпросмотр, сборка под Windows/macOS и
-  HTTP/CLI smoke с заглушкой транспорта; полярность, геометрия и реальная
-  печать требуют прогона на железе.
+- TSPL-поток проверен юнит-тестом ядра, PBM-предпросмотром и smoke с
+  заглушкой транспорта; на macOS печать через CUPS-очередь проверена на живом
+  принтере (см. §3.17), на **Windows и Linux** реальная печать на железе ещё
+  не проводилась.
 - Linux-транспорт использует прямой USB через `libusb-1.0` (интерфейс класса
   Printer `bInterfaceClass == 7`, Bulk OUT endpoint). Нужен пакет
   `libusb-1.0-0-dev` при сборке; для печати без root — udev-правило
@@ -902,14 +998,17 @@ cat /tmp/label.tspl   # должно быть: SIZE 43 mm, 25 mm / GAP 3 mm, 0 m
 
 ### 4.2. `wxt.config.ts`
 
-- `filterEntrypoints` — **белый список** того, что попадает в сборку:
-  `background`, `popup`, `sendPrintNum`, `labelCopy`, `pageHook`.
+- `filterEntrypoints` — **белый список** (7 точек входа): `background`,
+  `popup`, `sendPrintNum`, `hotkeyToggle`, `debtorWatch`, `labelCopy`, `pageHook`.
   Файлы вне списка остаются в `src/`, но не собираются и не регистрируются.
 - `manifest.permissions`: `storage`, `scripting` (только то, что реально
   используется; `nativeMessaging` удалён — см. §4.13).
-- `host_permissions`: `http://localhost/*`, `http://127.0.0.1/*`,
-  `https://turbo-pvz.ozon.ru/*` (для `scripting.executeScript` в MAIN-мир),
-  `https://sergeikabak.github.io/*` (загрузка `rules.json` с GitHub Pages).
+- `host_permissions`: `http://127.0.0.1/*` (локальная служба, любой порт),
+  `https://turbo-pvz.ozon.ru/*` (`scripting.executeScript` в MAIN-мир и инъекция
+  `pageHook`), `https://sergeikabak.github.io/*` (`rules.json` и `latest.json`
+  с GitHub Pages). `http://localhost/*` в манифесте **нет** — на macOS
+  `localhost` отвечает AirPlay; CI валит сборку при `localhost` в
+  `host_permissions`.
 - `srcDir: src`, `outDir: output` → `output/chrome-mv3`.
 - `vite`: JSX automatic + `preact`, `target: es2022`,
   `modulePreload.polyfill: false` (CSP MV3 запрещает inline-скрипты),
@@ -1005,7 +1104,9 @@ const API_BASE = `http://127.0.0.1:${PORT}`;
 `PrintSettings`: `printer`, `paper`, `idNum`, `endLine`, `hybrid`, `expand`,
 `running`, `qrWithNumber`, `checker`, `checkerMm`, `outline`, `outlineMm`,
 `printerMode`, `labelGapMm`, `rawXOffsetMm`, `rawTransport`, `rawHost`,
-`rawPort`, `papers`, `features?` — имена совпадают с `config.json`.
+`rawPort`, `previewDir`, `papers`, `features?` — имена совпадают с `config.json`.
+`tsplFont` (`"raster"` / `"1".."8"`) есть в конфиге TSPL-службы, но в
+`PrintSettings` и popup его нет — задаётся только через `POST /config` (см. §3.5).
 Все функции «мягко» глотают сетевые ошибки: popup показывает
 «Приложение PrintNum не запущено» вместо исключения.
 
@@ -1223,11 +1324,15 @@ Ozon сначала находит `entityId` запросом `POST /p-api/arti
 
 ### 4.11. Popup
 
-`App.tsx` рендерит по порядку:
+`App.tsx` рендерит 7 компонентов по порядку:
 
-1. **StatusPrinting** — `GET /` → «Печать активна» / «Печать не активна»
+1. **UpdateBanner** — баннер новой версии (из `latest.json` на GitHub Pages),
+   кнопка «Обновить автоматически» (`POST /update/extension`) и ручная
+   проверка обновлений; при уже применённой версии повторно не предлагает
+   (`appliedVersion`, см. §4.18).
+2. **StatusPrinting** — `GET /` → «Печать активна» / «Печать не активна»
    (подсказка «Проверьте, что приложение PrintNum запущено»).
-2. **PrintSettingsPanel** — `GET /config`, `/papers`, `/listPrinters`,
+3. **PrintSettingsPanel** — `GET /config`, `/papers`, `/listPrinters`,
    `/service`; переключатель `running`, принтер, размер этикетки, флаги
    `idNum`/`endLine`/`hybrid` + `expand` (порог виден только при `hybrid`),
    кнопка «Обновить», блок автозагрузки (`/service/install|uninstall`).
@@ -1238,10 +1343,17 @@ Ozon сначала находит `entityId` запросом `POST /p-api/arti
    Есть чекбоксы **«QR товара рядом с номером»** (`qrWithNumber`),
    **«Шахматка (экономия термоголовки)»** (`checker` + `checkerMm`, мм) и
    **«Обводка по контуру»** (`outline` + `outlineMm`, мм).
-3. **AutoPrintPanel** — режим (`xhr`/`dom`/`both`/`off`), «Полки (-88)»,
+4. **AutoPrintPanel** — режим (`xhr`/`dom`/`both`/`off`), «Полки (-88)»,
    «При упаковке», `dedupeMs`, предупреждение при старом сервере, последнее
-   событие автопечати.
-4. **BarcodeGenerator** — ввод текста, SVG-превью, кнопки «Печать через
+   событие автопечати, настройки приёмки по скану (`receiveUrl` и JSON-пути).
+5. **RulesPanel** — «Правила перехвата Ozon»: активный конфиг и источник
+   (`встроенные`/`rules.json`/локальный импорт), URL `rules.json`, импорт и
+   сброс к `DEFAULT_RULES`, песочница разбора, захват нераспознанных ответов
+   (см. §7.1).
+6. **DebtorsPanel** — база должников (`debtors`): CRUD, импорт/экспорт JSON,
+   диагностика `debtorStats`, галки блокировки кнопки выдачи (`debtorBlockGiveout`)
+   и блокировки ШК не с выдачи (`scanGuard`, см. §4.17).
+7. **BarcodeGenerator** — ввод текста, SVG-превью, кнопки «Печать через
    PrintNum» (HTTP POST `/print-barcode`) и «Печать из браузера», подхват
    `lastCopiedLabel`.
 
@@ -1541,10 +1653,12 @@ URL-подстрока и JSON-пути (`receiveUrl`, `receiveAddressPath`, `re
 
 | Файл | Содержимое |
 |---|---|
-| `PrintNum-<ver>-windows.zip` | папка `PrintNum/`: `extension/`, `printnum-win7.exe`, `config.json`, `install.ps1`, `README.txt` |
+| `PrintNum-<ver>-windows.zip` | папка `PrintNum/`: `extension/`, `printnum-win7.exe`, `config.json`, `install.ps1`, `update-extension.ps1`, `README.txt` |
 | `printnum-extension-<ver>.zip` | только `output/chrome-mv3`, `manifest.json` в корне архива |
-| `printnum-win7.exe`, `config.json` | служба отдельно |
-| `install.ps1` | установщик для оператора (Windows PowerShell) |
+| `printnum-win7.exe`, `config.json` | GDI-служба отдельно |
+| `install.ps1`, `update-extension.ps1` | установщик и helper автообновления (Windows PowerShell) |
+| `printnum-tspl-<ver>-windows.exe`, `printnum-tspl-<ver>-linux` | TSPL-служба для Windows и Linux (добавляет `release.yml`) |
+| `printnum-tspl-<ver>-macos` | TSPL-служба для macOS — только если macOS-джоба успела до публикации (`continue-on-error`; в v2.6.0 ассета нет из-за гонки `publish`/`macos` — `docs/improvement-plan.md` P2-1) |
 | `SHA256SUMS.txt` | `shasum -a 256` по архивам/exe/ps1 |
 
 **Установка.** `install.ps1` берёт последний релиз через GitHub API, качает
@@ -1553,14 +1667,24 @@ URL-подстрока и JSON-пути (`receiveUrl`, `receiveAddressPath`, `re
 `127.0.0.1:5000`, кладёт путь к папке расширения в буфер и открывает
 `chrome://extensions`. Прав администратора не требует, реестр не трогает.
 
-**Автоматизация.** `.github/workflows/release.yml` на тег `v*`: mingw-w64 + zip,
-`npm ci`, `tsc --noEmit`, `release.sh`, проверка «`manifest.json` в корне
-архива» и «нет `api-ms-win-crt` в exe», затем `softprops/action-gh-release`
-с файлами и текстом установки.
+**Автоматизация.** `.github/workflows/release.yml` на тег `v*` (и вручную с
+`dry_run`): mingw-w64 + zip + gcc + libusb, `npm ci`, `tsc --noEmit`,
+`release.sh`, затем `build_linux.sh` и `build_win.sh` (TSPL-бинарники
+раскладываются как `printnum-tspl-<ver>-*`), проверка «`manifest.json` в корне
+архива», «нет `api-ms-win-crt` в exe» и наличие TSPL-файлов. Отдельная джоба
+`macos` собирает `printnum-mac` с `continue-on-error: true`; `publish`
+(`needs: [build]`) добавляет его и пересчитывает `SHA256SUMS.txt`, если он уже
+есть на момент публикации. Гонка `publish`/`macos` — известная проблема
+(`docs/improvement-plan.md` P2-1): в v2.6.0 macOS-бинарник в релиз не попал. Публикация —
+`softprops/action-gh-release` с файлами и текстом установки.
 
-**Обновление у пользователя.** Распаковать новый архив поверх папки
+**Обновление у пользователя.** Автоматически: баннер в popup → «Обновить
+автоматически» → `POST /update/extension` (GDI-служба запускает
+`update-extension.ps1`; macOS/Linux-TSPL — нативный `curl` + `unzip`;
+Windows TSPL — `501`). Вручную: распаковать новый архив поверх папки
 (сохранив `config.json`) → в `chrome://extensions` нажать «Обновить» →
-**перезагрузить вкладку Ozon** (иначе работает старый `pageHook`).
+**перезагрузить вкладку Ozon** (иначе работает старый `pageHook`). В Chrome
+Web Store обновление ставит сам браузер.
 
 **Страницы.** `docs/` (GitHub Pages, Source: `main` / `docs`) — `index.html`,
 `install.html`, `privacy.html`; политика конфиденциальности для магазинов:
@@ -1578,7 +1702,7 @@ URL-подстрока и JSON-пути (`receiveUrl`, `receiveAddressPath`, `re
 | Транспорт | HTTP/1.1, без keep-alive | `fetch` из popup и service worker |
 | Адрес | `INADDR_LOOPBACK` (`127.0.0.1`) | `http://127.0.0.1:${PORT}` |
 | Порт | `DEFAULT_PORT 5000` (константа в C) | `VITE_PRINTNUM_PORT` (build-time), дефолт `5000` |
-| Разрешения браузера | — | `host_permissions`: `http://localhost/*`, `http://127.0.0.1/*`, `https://sergeikabak.github.io/*` |
+| Разрешения браузера | — | `host_permissions`: `http://127.0.0.1/*`, `https://turbo-pvz.ozon.ru/*`, `https://sergeikabak.github.io/*` (`localhost` нет) |
 | CORS | `Access-Control-Allow-Origin: *` + методы/заголовки | не требуется для host_permissions, но не мешает |
 | Авторизация | отсутствует | отсутствует |
 
@@ -1620,11 +1744,14 @@ URL-подстрока и JSON-пути (`receiveUrl`, `receiveAddressPath`, `re
 
 | Сервер | Расширение | Что работает |
 |---|---|---|
-| новый (`features:["shelf-dash"]`) | новый | всё: ячейки, полки, QR, настройки, автозагрузка |
+| новый (`features` c `shelf-dash`) | новый | всё: ячейки, полки, QR, настройки, автозагрузка, автообновление |
 | старый (без `features`) | новый | ячейки и QR работают; полки блокируются с подсказкой «Обновите PrintNum»; в AutoPrintPanel — предупреждение |
 | новый | старый | всё, что умел старый (ячейки, QR); новые поля конфига сервер принимает, но старое расширение их не показывает |
 | нет сервера | любой | popup: «Печать не активна»; печать: сетевые ошибки в `lastAutoPrintEvent`; настройки не редактируются |
 | сервер, порт ≠ порт расширения | любой | связи нет (fetch на закрытый порт) |
+
+TSPL-служба дополнительно объявляет `tspl-raw` и `tspl-font` — расширение их
+пока не использует (важно только `shelf-dash`).
 
 Версионирование: сервер объявляет возможности через `features` в
 `GET /config` и ответе `POST /config`; расширение проверяет их перед
@@ -1695,7 +1822,8 @@ python3 -c "import json;m=json.load(open('output/chrome-mv3/manifest.json'));pri
 6. **Печать не ретраится.** Повтор HTTP-запроса = лишняя этикетка.
    Порядок обеспечивает `printChain` в background.
 7. **Один запрос — одно соединение.** Не рассчитывать на keep-alive/сессии.
-8. **Тело ≤ 4096, JSON ≤ 8192, принтеров ≤ 8, papers ≤ 16.** Большие данные
+8. **Лимиты: GDI — тело ≤ 4096, JSON ≤ 8192, принтеров ≤ 8; TSPL —
+   `JSON_CAP 32768`, `BODY_MAX 8192`; `papers` ≤ 16 везде.** Большие данные
    (например, список принтеров на терминальном сервере) усекаются.
 9. **`features` не сохраняется в `config.json`** — только в API-ответах.
 10. **`filterEntrypoints` — единственный переключатель сборки** content-скриптов.
@@ -1707,7 +1835,9 @@ python3 -c "import json;m=json.load(open('output/chrome-mv3/manifest.json'));pri
 13. **Все сетевые вызовы клиента «мягкие»**: отсутствие сервера — штатное
     состояние, а не исключение. Сохранять это поведение.
 14. **Popup не должен зависеть от disabled-модулей**: `App.tsx` импортирует
-    только 4 панели; возврат функций = импорт + запись в `filterEntrypoints`.
+    7 компонентов (`UpdateBanner`, `StatusPrinting`, `PrintSettingsPanel`,
+    `AutoPrintPanel`, `RulesPanel`, `DebtorsPanel`, `BarcodeGenerator`);
+    возврат функций = импорт + запись в `filterEntrypoints`.
 15. **Кириллица нигде в печати не поддерживается** (ни Code128, ни QR, ни
     `/print-number`). Текстовые ячейки (`Возврат-1`) отбрасываются на клиенте
     (`CELL_CODE_RE`: 1–4 цифры в каждой части, макс. 9999) и на сервере.
@@ -1730,6 +1860,10 @@ python3 -c "import json;m=json.load(open('output/chrome-mv3/manifest.json'));pri
 | Поменять геометрию QR-этикетки | `draw_qr_label_core` (C) **и** `qrLabel.ts` (preview) | держать константы синхронными (0.5/0.125/4/6 мм, 88 px) |
 | Поменять формат номера ячейки | `is_printable`-блок в `handle_request` (там же лимит 4 цифры) + `prepare_label_data` | клиент: `CELL_CODE_RE`, `normalizePlacement` |
 | Вернуть native messaging | `wWinMain` (`--native-host`) + клиентский модуль + `permissions` (см. §4.13) | host-манифест, реестр/каталог хостов |
+
+Обязательные проверки перед сдачей (уровни L0–L3, чек-лист PR, правила CI и матрица
+«тип изменения → что проверить») — в
+[`docs/development-rules.md`](./docs/development-rules.md).
 
 ### 7.1. Как поправить/добавить URL Ozon (эндпоинт)
 
@@ -1884,37 +2018,54 @@ npx esbuild /tmp/test.ts --bundle --platform=node --format=cjs \
 
 | Workflow | Когда | Что делает |
 |---|---|---|
-| `.github/workflows/ci.yml` | push в любую ветку, PR, вручную | 2 параллельных job'а (см. ниже) |
-| `.github/workflows/release.yml` | тег `v*` | сборка релиза + публикация GitHub Release |
+| `.github/workflows/ci.yml` | push в любую ветку, PR, вручную | 5 job'ов (`windows-smoke` стартует после `server`, остальные — параллельно; см. ниже) |
+| `.github/workflows/release.yml` | тег `v*`, `workflow_dispatch` (`dry_run`) | сборка релиза (GDI + TSPL Linux/Windows, macOS — `continue-on-error`) + публикация GitHub Release |
 | `.github/workflows/pages.yml` | push в `main` с изменениями в `docs/` | деплой страниц на GitHub Pages |
 
-Job'ы `ci.yml`:
+Job'ы `ci.yml` (5):
 
 - **server** — `SKIP_EXTENSION=1 ./build.sh` (MinGW), затем проверки:
   нет `api-ms-win-crt` в импортах (иначе Win7 не запустит), subsystem
   `Windows GUI` у `printnum-win7.exe`,
   компиляция с `-Wall -Wextra` без единого предупреждения; exe уходят
   артефактом;
-- **extension** — `npm ci` → `npm run compile` → `npm run build` → проверка
-  манифеста (MV3, semver, описание ≤132, иконка 128, только `storage`/
-  `scripting`, никаких `localhost`/`<all_urls>` в `host_permissions`) →
-  `npm run pack:store` (архив с `manifest.json` в корне); артефакт;
-Smoke-тестов API в CI нет: `wine` с i386-архитектурой на раннере ставится
-минутами и подвисает на `apt`, а окружение ПВЗ (принтер + драйвер Windows)
-не воспроизвести. Эти 27 проверок — локальные: `./wine-ctl.sh start &&
-./wine-ctl.sh test`.
+- **windows-smoke** — на `windows-latest`, `needs: server`: берёт exe и `config.json`
+  из артефакта, гоняет CLI-демо (`--demo-file`, `--demo-qr`, `--demo-cell-qr`,
+  `--raw-dump`, `--raw-dump-barcode`), запускает реальный exe и проверяет HTTP API
+  на `127.0.0.1:5000`, `previewDir` → BMP (344×200), сохранение `config.json`
+  в `%APPDATA%\PrintNum`;
+- **tspl-linux** — `tests/test_core.c` (`gcc -O2 -Wall -Wextra -Werror`),
+  `sh cPrintNum/tests/smoke_tspl.sh`, кросс-сборка Windows
+  (`CC=x86_64-w64-mingw32-gcc ./build_win.sh`), сборка `./build_linux.sh` и
+  проверка `dist/printnum-linux --list-printers`;
+- **tspl-macos** — `./build_mac.sh` + юнит-тест ядра (`clang`);
+- **extension** — `npm ci` → `npm run format:check` → `npm run compile` →
+  `npm run build` → проверка манифеста (MV3, semver, описание ≤132, иконка 128,
+  только `storage`/`scripting`, никаких `localhost`/`<all_urls>` в
+  `host_permissions`) → `npm run pack:store -- --no-build` (архив с `manifest.json`
+  в корне); артефакты.
 
-Тег для релиза: `git tag v2.6.0 && git push origin v2.6.0` (workflow `Release` соберёт Windows/Linux/macOS-бинарники, расширение и архивы).
+Smoke-тестов API под Wine в CI нет: `wine` с i386-архитектурой на раннере ставится
+минутами и подвисает на `apt`, а окружение ПВЗ (принтер + драйвер Windows)
+не воспроизвести. В CI его частично закрывают `windows-smoke` (реальный exe)
+и `tests/smoke_tspl.sh` (Linux, транспортная заглушка). Полный 27-проверочный
+набор — локально: `./wine-ctl.sh start && ./wine-ctl.sh test`.
+
+Тег для релиза: `git tag vX.Y.Z && git push origin vX.Y.Z` (workflow `Release` соберёт Windows/Linux/macOS-бинарники, расширение и архивы; macOS-бинарник попадает в релиз, только если macOS-джоба с `continue-on-error` собралась — см. §4.18).
 
 ### Локальный минимум
 
-Автотестов в проекте нет. Практический минимум:
+Автотесты: `tests/test_core.c` (ядро TSPL) и `tests/smoke_tspl.sh` (CLI + HTTP
+с транспортной заглушкой). Практический минимум:
 
 | Что | Команда |
 |---|---|
-| Сборка сервера + расширения + архив | `./build.sh` (`SKIP_EXTENSION=1` — только exe); цель — Windows 7 x64 |
+| Сборка GDI exe + расширения + архив | `./build.sh` (`SKIP_EXTENSION=1` — только exe); цель — Windows 7 x64 |
+| Сборка TSPL (Windows / macOS / Linux) | `./build_win.sh` (нужен MinGW-w64), `./build_mac.sh` (Xcode CLT), `./build_linux.sh` (gcc + `libusb-1.0-0-dev`) |
 | Где взять MinGW | macOS: `brew install mingw-w64`; Debian/Ubuntu: `apt install mingw-w64`; Fedora: `dnf install mingw64-gcc` |
-| Живой сервер | `./wine-ctl.sh start` / `stop` / `status` / `logs` / `reset` |
+| Юнит-тест ядра TSPL | `gcc -O2 -Wall -Wextra -Werror -Isrc src/qr.c src/canvas.c src/tspl.c tests/test_core.c -o /tmp/test_core && /tmp/test_core` |
+| Smoke TSPL (CLI + HTTP) | `sh tests/smoke_tspl.sh` (Linux/macOS, нужен curl) |
+| Живой сервер (GDI) | `./wine-ctl.sh start` / `stop` / `status` / `logs` / `reset` |
 | Контракт API (27 проверок) | `./wine-ctl.sh test` (проверено: `27 passed, 0 failed`); адрес задаётся `PRINTNUM_URL` — можно проверить службу на Windows/другой машине: `PRINTNUM_URL=http://192.168.1.20:5000 ./wine-ctl.sh test` |
 | Форматирование | `cd extension && npm run format` (prettier, стиль в `.prettierrc.json`); проверка — `npm run format:check` |
 | Отступы/переносы во всех редакторах | `.editorconfig` в корне (C — 4 пробела, TS/JSON/YAML — 2) |
@@ -1924,7 +2075,8 @@ Smoke-тестов API в CI нет: `wine` с i386-архитектурой н�
 | Демо QR-этикетки | `wine printnum-win7.exe --demo-qr "ii19382868529" label.bmp` |
 | Демо «номер + QR товара» | `wine printnum-win7.exe --demo-cell-qr "163-1" "ii19382868529" label.bmp` → `zbarimg` декодирует ШК |
 | Разбор ответов Ozon + `findBarcode` | esbuild-бандл теста в node: 13 проверок (ячейка, полка, без ШК, глубокий ШК, мусор, бюджет обхода) |
-| E2E через расширение без бумаги | `POST /config {"previewDir":"C:\\PrintNum\\preview"}` → печать из Ozon → в папке `label_<текст>_<тики>.bmp` |
+| E2E через расширение без бумаги | `POST /config {"previewDir":"C:\\PrintNum\\preview"}` → печать из Ozon → в папке `label_<текст>_<тики>.bmp` (TSPL — `.pbm`) |
+| TSPL-дамп и PBM без принтера | `./dist/printnum-mac --tspl-dump "163-1" "ii19382868529" out.tspl`; `./dist/printnum-mac --pbm "163-1" "ii19382868529" out.pbm` |
 | RAW-поток ESC/POS | `--raw-dump "163-1" "ii…" label.bin` → разобрать байты: `ESC @`, `GS v 0` (344×200), `ESC J` (3 мм); растр декодируется `zbarimg` |
 | Предупреждения C (`-Wextra`) | `x86_64-w64-mingw32-gcc … -Wall -Wextra …` → **0 предупреждений** |
 | Корректность QR-энкодера | `sips -s format png label.bmp --out q.png && zbarimg -q --raw q.png` → `ii19382868529` |
@@ -1985,10 +2137,10 @@ QR-этикетка декодируется `zbarimg` в исходное зн�
 
 - **Rust/Slint/tiny_http версия** (`src-printnum/`) и **Python/Flask**
   (`amvera/`) удалены из рабочей папки. Графический интерфейс (окно Slint)
-  больше не поддерживается: приложение — только служба, окно не создаётся. Этот README описывает **только**
-  C-службу и расширение. Упоминания `printnum.exe` относятся к прежнему
-  Rust-бинарнику — сейчас артефакты называются `printnum-win7.exe` /
-  `printnum-win7.exe`.
+  больше не поддерживается: приложение — только служба, окно не создаётся. Этот README описывает **обе**
+  C-службы (GDI и TSPL, см. §3.16–3.17) и расширение. Упоминания `printnum.exe` относятся к прежнему
+  Rust-бинарнику — сейчас артефакты называются `printnum-win7.exe`,
+  `printnum-tspl-<ver>-windows.exe`, `printnum-tspl-<ver>-linux`, `printnum-tspl-<ver>-macos`.
 - **`PRINTNUM_PORT`, `.env`, `--dry-run`, `--tui`, `--service-status`,
   `--install-autostart`** — возможности Rust-версии. В C-сборке их **нет**:
   порт фиксирован, dry-run только через `PRINTNUM_DRY_RUN` для CLI,
@@ -2006,7 +2158,7 @@ QR-этикетка декодируется `zbarimg` в исходное зн�
 - **Шахматка без обводки** (`checker:true, outline:false`) раньше заливала
   белым все клетки прямоугольника — этикетка выходила без цифр. Исправлено:
   `checker_fill()` гасит только каждую вторую клетку.
-- **Удалённый код расширения** (недостижим из пяти собираемых entrypoint'ов):
+- **Удалённый код расширения** (недостижим из семи собираемых entrypoint'ов):
   12 content-скриптов (`hide*`, `qr*`, `autoscript*`), popup-панели
   (`Help`, `qrCommands`, `autoscript`, `SettingSection`, `hide/*`),
   `components/{accordion,opeTabURL}.tsx`, `hooks/useStorageState.ts`,
@@ -2031,6 +2183,12 @@ QR-этикетка декодируется `zbarimg` в исходное зн�
 - **Один лок-файл** (`package-lock.json`, npm); `pnpm-lock.yaml` удалён.
   `esbuild` остаётся в devDependencies: без него `tsc --noEmit` падает на
   типах `vite.esbuild` в `wxt.config.ts` (проверено).
+- **Исправленные устаревшие утверждения (2.6.0):** «2 job'а в CI» → 5 джоб;
+  `http://localhost/*` в `host_permissions` (в манифесте его нет, CI валит
+  сборку за `localhost`); «`checker` — дефолт кода `false`» → `true` в обеих
+  службах; TSPL-движок «в ветке `feat/tspl-crossplatform`» → в `main` с 2.5.0;
+  «`App.tsx` рендерит 4 панели» → 7 компонентов; `build.sh` «собирает два exe»
+  → один; `-Os` → `-O2`.
 
 ---
 
@@ -2047,7 +2205,8 @@ QR-этикетка декодируется `zbarimg` в исходное зн�
 | **`idNum`** | показывать часть после дефиса мелким шрифтом |
 | **`checker` / `checkerMm`** | шахматная заливка цифры и размер клетки (экономия термоголовки) |
 | **`outline` / `outlineMm`** | сплошной контур по краю глифа и его толщина |
-| **`features`** | список возможностей сервера в API (`["shelf-dash"]`), в файл не пишется |
+| **`tsplFont`** | шрифт номера в TSPL-службе: `"raster"` (по умолчанию) или встроенный `"1"`…`"8"` |
+| **`features`** | список возможностей сервера в API (GDI: `["shelf-dash","qr-number","qr-module-px"]`; TSPL — плюс `"tspl-raw"`, `"tspl-font"`), в файл не пишется |
 | **`Placement`** | нормализованное событие печати: `{text, kind: cell\|shelf, endpoint, origin, dedupe, raw}` |
 | **`origin`** | источник события: `xhr` (pageHook), `dom` (наблюдатель), `scanner` (эмулятор/dev) |
 | **`runAt: document_start`** | content script запускается до разбора DOM страницы |

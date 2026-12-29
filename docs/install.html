@@ -48,32 +48,53 @@
 <body>
 <main>
   <h1>Установка PrintNum</h1>
-  <p class="lead">Печать этикеток ячеек и QR для ПВЗ Ozon. Windows 7 SP1 и новее, Chrome/Edge/Opera.</p>
+  <p class="lead">Печать этикеток ячеек и QR для ПВЗ Ozon. Windows (GDI-драйвер и TSPL), macOS и Linux (TSPL); Chrome/Edge/Opera 109+.</p>
 
   <p>
     <a class="btn" href="https://github.com/SergeiKabak/cPrintNum/releases/latest">Скачать последний релиз</a>
-    <span class="muted">&nbsp; install.ps1 — установка одной командой</span>
+    <span class="muted">&nbsp; install.ps1 — 4 шага установки (только Windows)</span>
   </p>
 
   <h2>Что нужно</h2>
   <table>
-    <tr><th>Что</th><th>Зачем</th></tr>
-    <tr><td>Windows 7 SP1 x64 и новее</td><td>служба печати — обычный exe, без установки</td></tr>
-    <tr><td>Принтер этикеток в системе</td><td>печать через драйвер Windows (203 dpi, 43×25 мм)</td></tr>
-    <tr><td>Chrome 109+ / Edge 109+ / Opera</td><td>расширение (Manifest V3)</td></tr>
-    <tr><td>Доступ к turbo-pvz.ozon.ru</td><td>рабочая вкладка ПВЗ</td></tr>
+    <tr><th>Платформа</th><th>Служба печати</th><th>Что нужно</th></tr>
+    <tr>
+      <td>Windows 7 SP1 x64 и новее (GDI / ESC-POS)</td>
+      <td><code>printnum-win7.exe</code> — основной, без установки</td>
+      <td>Принтер этикеток с драйвером Windows (203 dpi, 43×25 мм); доступ к <code>turbo-pvz.ozon.ru</code></td>
+    </tr>
+    <tr>
+      <td>Windows 7 SP1 x64 и новее (TSPL)</td>
+      <td><code>printnum-tspl-&lt;версия&gt;-windows.exe</code></td>
+      <td>TSPL-принтер (USB или спулер); та же ОС и браузер</td>
+    </tr>
+    <tr>
+      <td>macOS 12+, Apple Silicon (arm64); для Intel — сборка из исходников <code>./build_mac.sh</code></td>
+      <td><code>printnum-tspl-&lt;версия&gt;-macos</code></td>
+      <td>TSPL-принтер (USB через IOKit или CUPS-очередь); для сборки из исходников — Xcode Command Line Tools (<code>clang</code>)</td>
+    </tr>
+    <tr>
+      <td>Linux x86_64</td>
+      <td><code>printnum-tspl-&lt;версия&gt;-linux</code></td>
+      <td>TSPL-принтер (USB-класс Printer, libusb); udev-правила для доступа без root; для сборки — <code>libusb-1.0-0-dev</code></td>
+    </tr>
+    <tr>
+      <td>Браузер (все платформы)</td>
+      <td>расширение PrintNum</td>
+      <td>Chrome 109+ / Edge 109+ / Opera (Manifest V3)</td>
+    </tr>
   </table>
 
-  <h2>Автоматическая установка</h2>
+  <h2>Автоматическая установка (Windows)</h2>
   <ol class="steps">
     <li>Скачайте <code>install.ps1</code> из последнего релиза.</li>
     <li>Правая кнопка → <b>Выполнить с PowerShell</b>.</li>
     <li>Скрипт скачает архив, распакует в <code>%LOCALAPPDATA%\PrintNum</code>, запустит службу, откроет <code>chrome://extensions</code> и скопирует путь к папке расширения в буфер.</li>
     <li>В открывшемся окне: «Режим разработчика» → «Загрузить распакованное» → вставить путь из буфера.</li>
   </ol>
-  <div class="warn">Права администратора не нужны. Скрипт скачивает только с GitHub, ничего не пишет в реестр и не ставит службу Windows.</div>
+  <div class="warn">Права администратора не нужны. Скрипт скачивает только с GitHub, ничего не пишет в реестр и не ставит службу Windows. Скрипт только для Windows; на macOS и Linux — см. раздел ниже. По умолчанию ставится GDI-служба; TSPL-движок на Windows включается параметром <code>-Engine tspl</code> (тогда нужны также <code>printnum-tspl-&lt;версия&gt;-windows.exe</code> и отдельно распакованное расширение).</div>
 
-  <h2>Вручную</h2>
+  <h2>Вручную (Windows)</h2>
   <ol class="steps">
     <li>Скачайте <code>PrintNum-&lt;версия&gt;-windows.zip</code> и распакуйте в любую папку (например, <code>C:\PrintNum</code>).</li>
     <li>Запустите <code>printnum-win7.exe</code> — это служба печати, окна нет. Брандмауэр: разрешить для частных сетей.<br>
@@ -82,26 +103,95 @@
     <li>Включите «Режим разработчика» и нажмите «Загрузить распакованное», выберите папку <code>extension</code> рядом с exe.</li>
     <li>Откройте <code>https://turbo-pvz.ozon.ru</code> и обновите вкладку (<kbd>F5</kbd>).</li>
   </ol>
+  <p><b>Если нужна TSPL-сборка на Windows</b> (например, для TSPL-принтера без драйвера): возьмите
+     <code>printnum-tspl-&lt;версия&gt;-windows.exe</code> и переименуйте его в <code>printnum-win7.exe</code>
+     рядом с папкой <code>extension</code> (её распакуйте из <code>printnum-extension-&lt;версия&gt;.zip</code>),
+     либо соберите сами: <code>CC=x86_64-w64-mingw32-gcc ./build_win.sh</code> →
+     <code>dist/printnum-win7.exe</code>. В TSPL-сборке на Windows автообновление расширения через службу
+     (<code>POST /update/extension</code>) не реализовано — возвращается <code>501</code>.</p>
+
+  <h2>macOS и Linux (TSPL)</h2>
+  <p>Для macOS и Linux используется кроссплатформенная TSPL-служба: она печатает через USB
+     (IOKit на macOS, libusb на Linux) или CUPS-очередь. Расширение то же самое и ставится так же —
+     распакованной папкой <code>extension</code>.</p>
+  <ol class="steps">
+    <li><b>Готовый бинарник.</b> Скачайте из последнего релиза <code>printnum-tspl-&lt;версия&gt;-macos</code>
+        или <code>printnum-tspl-&lt;версия&gt;-linux</code> и сделайте исполняемым
+        (<code>chmod +x printnum-tspl-...</code>). macOS-бинарник может отсутствовать в релизе
+        (если macOS-раннер был недоступен) — тогда соберите из исходников.</li>
+    <li><b>Или сборка из исходников.</b> В папке <code>cPrintNum</code>:<br>
+        macOS — <code>./build_mac.sh</code> (нужны <code>clang</code> и IOKit/CoreFoundation/CUPS), результат <code>dist/printnum-mac</code>.<br>
+        Linux — <code>./build_linux.sh</code> (нужны <code>gcc</code> и <code>libusb-1.0-0-dev</code>,
+        например <code>sudo apt install libusb-1.0-0-dev</code>), результат <code>dist/printnum-linux</code>.</li>
+    <li><b>Проверьте список принтеров:</b> <code>./dist/printnum-mac --list-printers</code>
+        (или <code>./dist/printnum-linux --list-printers</code>). На macOS принтер может быть виден как
+        CUPS-очередь (<code>cups:...</code>) или USB-устройство (<code>usb:...</code>). На Linux
+        перечисляются только USB-интерфейсы класса Printer (7), vendor-specific устройства не видны.</li>
+    <li><b>Linux: доступ к USB без root.</b> Создайте файл
+        <code>/etc/udev/rules.d/99-printnum.rules</code> со строкой
+        <code>SUBSYSTEM=="usb", ATTRS{bInterfaceClass}=="07", TAG+="uaccess"</code>
+        (или <code>MODE="0666"</code>), затем выполните
+        <code>sudo udevadm control --reload-rules &amp;&amp; sudo udevadm trigger</code> и перезайдите в сессию.</li>
+    <li><b>Запуск службы:</b> <code>./dist/printnum-linux</code> (или <code>./dist/printnum-mac</code>) —
+        окна нет, HTTP на <code>127.0.0.1:5000</code>. Проверка: откройте
+        <a href="http://127.0.0.1:5000/">http://127.0.0.1:5000/</a>. Принтер и бумагу <code>43*25</code>
+        выберите в popup расширения или через <code>POST /config</code>.</li>
+    <li><b>Проверка без принтера:</b>
+        <code>./dist/printnum-mac --tspl-dump "163-1" "ii19382868529" /tmp/label.tspl</code> и
+        <code>--pbm "163-1" "ii19382868529" /tmp/label.pbm</code>. Предпросмотр (<code>previewDir</code>)
+        в TSPL-службе сохраняется в PBM.</li>
+  </ol>
+  <div class="note">Конфиг и лог службы: macOS — <code>~/Library/Application Support/PrintNum</code>
+     (<code>config.json</code>, <code>log.txt</code>), Linux — <code>~/.config/PrintNum</code>.
+     Каталог можно переопределить переменной <code>PRINTNUM_CONFIG_DIR</code>.</div>
+  <div class="note">Автозагрузка: на macOS <code>POST /service/install</code> создаёт LaunchAgent
+     <code>~/Library/LaunchAgents/com.printnum.service.plist</code> (<code>RunAtLoad</code>, запуск после входа
+     пользователя; LaunchDaemon не реализован). На Linux автозагрузки пока нет:
+     <code>POST /service/install</code> возвращает <code>{"ok": true}</code>, ничего не устанавливая —
+     добавьте запуск вручную (например, через <code>systemd --user</code> или <code>crontab</code>).</div>
 
   <h2>Проверка печати</h2>
   <ol class="steps">
     <li>Иконка PrintNum на панели браузера → вкладка «Печать».</li>
     <li>Проверьте принтер (кнопка «Обновить»), бумагу <code>43*25</code>, затем напечатайте тестовую ячейку, например <code>163-1</code>.</li>
-    <li>Нет принтера под рукой — включите «Предпросмотр» и укажите папку: этикетки сохранятся в BMP вместо печати.</li>
+    <li>Нет принтера под рукой — включите «Предпросмотр» и укажите папку: этикетки сохранятся в BMP (GDI-служба) или PBM (TSPL-служба) вместо печати.</li>
   </ol>
 
   <h2>Обновление</h2>
-  <p>Скачайте новый архив, распакуйте поверх папки установки (конфиг <code>config.json</code> можно сохранить),
-     затем в <code>chrome://extensions</code> нажмите «Обновить» у PrintNum и обязательно перезагрузите вкладку Ozon.</p>
+  <p><b>Автоматически (2.6.0).</b> При открытии popup расширение проверяет статический
+     <code>latest.json</code> на GitHub Pages. Если доступна новая версия, появляется баннер с кнопкой
+     <b>«Обновить автоматически»</b>: расширение отправляет <code>POST /update/extension</code> локальной
+     службе, та скачивает <code>printnum-extension-&lt;версия&gt;.zip</code> с GitHub Releases и заменяет файлы
+     распакованного расширения (Windows GDI — через <code>update-extension.ps1</code>; macOS и Linux —
+     нативно через <code>curl</code> и <code>unzip</code>), после чего расширение перезагружается.
+     На Windows TSPL-сборке эндпоинт возвращает <code>501</code> — там доступно только ручное обновление.</p>
+  <p><b>Вручную.</b> Скачайте новый архив, распакуйте поверх папки установки (конфиг <code>config.json</code>
+     можно сохранить), затем в <code>chrome://extensions</code> нажмите «Обновить» у PrintNum и обязательно
+     перезагрузите вкладку Ozon. Кнопка «Вручную» в баннере просто открывает релиз/архив — она нужна,
+     если автообновление недоступно или не удалось. При установке из Chrome Web Store обновление ставит
+     сам браузер, кнопка и <code>/update/extension</code> не используются.</p>
+
+  <h2>Автозагрузка службы</h2>
+  <table>
+    <tr><th>Платформа</th><th>Команда</th><th>Что создаётся</th></tr>
+    <tr><td>Windows (GDI и TSPL)</td><td><code>POST /service/install</code></td><td>Задача Планировщика задач <code>PrintNum</code> (запуск при старте, fallback при входе)</td></tr>
+    <tr><td>macOS</td><td><code>POST /service/install</code></td><td>LaunchAgent <code>~/Library/LaunchAgents/com.printnum.service.plist</code> (<code>RunAtLoad</code>, после входа пользователя)</td></tr>
+    <tr><td>Linux</td><td><code>POST /service/install</code></td><td>Пока заглушка: возвращает <code>{"ok": true}</code>, ничего не устанавливает — настройте автозагрузку вручную</td></tr>
+  </table>
+  <p>Пример: <code>curl -s -X POST http://127.0.0.1:5000/service/install</code>. Проверить статус —
+     <code>GET http://127.0.0.1:5000/service</code>, удалить — <code>POST /service/uninstall</code>.</p>
 
   <h2>Если не работает</h2>
   <table>
     <tr><th>Симптом</th><th>Что проверить</th></tr>
-    <tr><td>Popup пишет «служба недоступна»</td><td>запущен ли <code>printnum-win7.exe</code>; открывается ли <a href="http://127.0.0.1:5000/">127.0.0.1:5000</a>; не блокирует ли антивирус</td></tr>
+    <tr><td>Popup пишет «служба недоступна»</td><td>запущена ли служба (<code>printnum-win7.exe</code>, <code>printnum-tspl-&lt;версия&gt;-windows.exe</code>, <code>printnum-mac</code> или <code>printnum-linux</code>); открывается ли <a href="http://127.0.0.1:5000/">127.0.0.1:5000</a>; не блокирует ли антивирус</td></tr>
     <tr><td>Служба работает, принтера нет</td><td><code>http://127.0.0.1:5000/status-printer</code>; имя принтера в popup; драйвер в Windows</td></tr>
+    <tr><td><code>--list-printers</code> пуст на Linux</td><td>права на USB: добавьте udev-правило (<code>ATTRS{bInterfaceClass}=="07"</code>, <code>TAG+="uaccess"</code>), перезагрузите правила и перезайдите в сессию; vendor-specific устройства не перечисляются</td></tr>
+    <tr><td>Принтер не виден на macOS</td><td><code>./dist/printnum-mac --list-printers</code>, <code>lpstat -p</code>; для CUPS-очереди имя очереди указывается как <code>printer</code></td></tr>
     <tr><td>Этикетка серая / бледная</td><td>203 dpi и минимальный размер контрольной клетки 2 px — не уменьшайте плотность</td></tr>
     <tr><td>Ничего не происходит на скане</td><td>перезагрузить вкладку Ozon после установки/обновления расширения</td></tr>
-    <tr><td>Нужны логи</td><td>файл <code>%APPDATA%\PrintNum\log.txt</code> — служба пишет туда каждый запуск и ошибки печати</td></tr>
+    <tr><td>Автообновление не работает (<code>501</code> / ошибка)</td><td>на Windows TSPL-сборке <code>/update/extension</code> не реализован — обновите расширение вручную; на macOS/Linux проверьте связь с GitHub Releases</td></tr>
+    <tr><td>Нужны логи</td><td><code>%APPDATA%\PrintNum\log.txt</code> (Windows), <code>~/Library/Application Support/PrintNum/log.txt</code> (macOS), <code>~/.config/PrintNum/log.txt</code> (Linux) — служба пишет туда каждый запуск и ошибки печати</td></tr>
   </table>
 
   <p class="muted">Политика конфиденциальности: <a href="privacy.html">privacy.html</a> · Исходный код: <a href="https://github.com/SergeiKabak/cPrintNum">github.com/SergeiKabak/cPrintNum</a></p>

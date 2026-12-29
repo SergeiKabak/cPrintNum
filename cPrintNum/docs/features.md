@@ -3,23 +3,39 @@
 Документ фиксирует функциональность проекта и планы по развитию.
 Текущая стабильная линия — ветка `main` (версия 2.6.0).
 
+Смежные документы:
+
+| Документ | О чём |
+|---|---|
+| [`status-and-roadmap.md`](./status-and-roadmap.md) | статус, история версий, бэклог, известные проблемы |
+| [`platform-matrix.md`](./platform-matrix.md) | матрица платформ и возможностей (GDI vs TSPL, Windows/macOS/Linux) |
+| [`development-rules.md`](./development-rules.md) | нормативные правила: целевые платформы, проверки, DoD |
+| [`improvement-plan.md`](./improvement-plan.md) | план устранения слабых мест по итогам аудита |
+| [`../README.md`](../README.md) | единая база знаний: контракт API, рецепты, инварианты |
+
 ## 1. Что работает в main
 
 | Фича | Где / как |
 |---|---|
-| Печать этикеток ячеек 1–4 цифры и полок (`-88`) | C-служба `printnum-win7.exe`, `POST /print-number` |
-| QR товара рядом с номером (`qrWithNumber`) | `printnumber` + `qrModulePx`, этикетка 43×25 |
+| Две реализации службы печати | GDI/ESC-POS — `printnum-win7.c` (Windows 7 SP1 x64, без CRT, `build.sh`); кроссплатформенный TSPL-движок — `src/*.c`: `main.c`, `qr.c`, `canvas.c`, `tspl.c`, `transport_{win,mac,linux}.c` |
+| Платформы TSPL-сборки | Windows — `build_win.sh` → `dist/printnum-win7.exe`; macOS 12+ — `build_mac.sh` → `dist/printnum-mac` (IOKit/CoreFoundation/CUPS); Linux x86_64 — `build_linux.sh` → `dist/printnum-linux` (libusb-1.0; для USB без root — udev-правила). В релизе — `printnum-tspl-<ver>-windows.exe`, `-linux`, `-macos` |
+| Печать TSPL | `BITMAP`/`PRINT` + нативный `TEXT`, шрифт `tsplFont` (`"raster"` по умолчанию или `"1"`..`"8"`); транспорт — спулер/USB-класс Printer (Windows), IOKit + CUPS (macOS), libusb (Linux) |
+| Печать этикеток ячеек 1–4 цифры и полок (`-88`) | C-служба, `POST /print-number` (GDI и TSPL; в TSPL также алиас `POST /print`) |
+| QR товара рядом с номером (`qrWithNumber`) | `POST /print-number` + `qrModulePx` (по умолчанию 3 px), этикетка 43×25 |
 | Печать только ШК (`print-barcode`) | `POST /print-barcode` |
-| Предпросмотр в BMP вместо печати | `previewDir` в `config.json` |
+| Предпросмотр вместо печати | `previewDir` в `config.json`: GDI → BMP, TSPL → PBM |
+| CLI-демо без принтера (TSPL) | `--tspl-dump`, `--pbm`, `--list-printers` |
+| `features` в `/config` | GDI: `shelf-dash`, `qr-number`, `qr-module-px`; TSPL дополнительно `tspl-raw`, `tspl-font` |
 | Автопечать на приёмке Ozon | `pageHook` + `background` + `/print-number`; только `/receiving-v2/main` |
 | Перехват ответов Ozon по декларативным правилам | `ozonRules.ts`, `rules.json` с GitHub Pages |
 | Проверка должников и блокировка выдачи | `debtorWatch`, `giveoutGuard`, локальная база должников |
 | Блокировка приёмки чужих отправлений | `foreignGuard`: `Entity/Find` → `full-info` (`entitySubType=ArticlePosting`) → `destinationPlaceName` |
-| Автозагрузка службы (Windows) | задача Планировщика задач Windows `PrintNum` (`ONSTART`, fallback `ONLOGON`), `POST /service/install` |
+| Автозагрузка службы (Windows) | задача Планировщика задач Windows `PrintNum` (`ONSTART`, fallback `ONLOGON`), `POST /service/install` (GDI и TSPL) |
 | Автозагрузка службы (macOS) | LaunchAgent `~/Library/LaunchAgents/com.printnum.service.plist`, `RunAtLoad` (запуск при входе в систему), `POST /service/install` |
-| Автообновление распакованного расширения | `POST /update/extension`: Windows — `scripts/update-extension.ps1`; macOS — нативно `curl` + `unzip`, замена файлов в папке текущего расширения; кнопка в popup |
+| Автозагрузка службы (Linux) | не реализована: `POST /service/install` — заглушка `{"ok": true}`, `GET /service` → `{"installed": false}` |
+| Автообновление распакованного расширения | `POST /update/extension`: Windows GDI — `scripts/update-extension.ps1`; macOS/Linux — нативно `curl` + `unzip`, замена файлов в папке текущего расширения; Windows TSPL — `501 not implemented`; кнопка «Обновить автоматически» в popup |
 | Защита автообновления от повтора | `appliedVersion` в `updateInfo`: после успешной замены файлов та же версия повторно не ставится |
-| Обновление правил и проверка версии | `rulesStore.ts`, `updateCheck.ts`, баннер в popup |
+| Обновление правил и проверка версии | `rulesStore.ts`, `updateCheck.ts` (`latest.json`/`rules.json` с GitHub Pages), баннер в popup |
 
 ## 2. COM-сканер штрихкодов (экспериментальная фича)
 
@@ -93,7 +109,10 @@
   только GDI-служба `printnum-win7.exe`.
 - **Физический COM-сканер на Windows 10:** не проверялся.
 
-## 3. План развития COM-сканера (следующая итерация)
+## 3. План развития COM-сканера (не планируется к реализации)
+
+> Статус: **не планируется** (см. `improvement-plan.md`, «Что осознанно НЕ
+> делаем»). Раздел сохранён как архив наработок.
 
 Цель: сканировать штрихкод Netum C750 в фоне, при необходимости открывать
 браузер и вставлять код в поле поиска/приёмки без ручных действий оператора.
@@ -134,6 +153,9 @@
 
 ## 4. Нативная macOS-реализация
 
+Реализовано в 2.6.0; проверки ниже — **исторический прогон 2.5.8–2.6.0**
+(актуальная сводка проверок по платформам — [`platform-matrix.md`](./platform-matrix.md) §4).
+
 Добавлено в `src/main.c` (сборка `dist/printnum-mac`):
 - `GET /service` проверяет наличие `~/Library/LaunchAgents/com.printnum.service.plist`;
 - `POST /service/install` создаёт LaunchAgent с `ProgramArguments = [<путь к printnum-mac>, --service]` и `RunAtLoad=true`;
@@ -142,7 +164,7 @@
 - поиск папки расширения: `PRINTNUM_EXTENSION_DIR` (для отладки), рядом с бинарником (`extension/`), затем по профилям Chrome/Chromium/Edge/Supermium/Opera в `~/Library/Application Support/...`;
 - `updateCheck` сохраняет `appliedVersion`, чтобы после успешной замены не запускать установку по кругу до выхода новой версии.
 
-Проверено на macOS (нативная служба `dist/printnum-mac`, без Wine):
+Проверено на macOS в цикле 2.5.8–2.6.0 (нативная служба `dist/printnum-mac`, без Wine; исторический прогон):
 - `/service/install` создаёт plist, `/service/uninstall` удаляет;
 - `/update/extension` скачал реальный архив `v2.5.8`, заменил файлы в тестовой папке расширения;
 - popup: баннер «Доступна версия 2.5.9» → «Обновить автоматически» → один вызов обновления → перезагрузка расширения → повторный запуск не запускает обновление заново.

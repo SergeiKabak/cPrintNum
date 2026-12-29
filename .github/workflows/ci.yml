@@ -1,12 +1,17 @@
 name: CI
 
-# Что проверяем на каждый push и на каждый PR:
-#   1. C-служба собирается под Win7 x64 без CRT и без предупреждений;
-#   2. на Windows-раннере exe запускается и проходит smoke-тесты CLI/API/preview;
-#   3. расширение проходит tsc + сборку WXT, манифест валиден.
+# Что проверяем на каждый push и на каждый PR (5 джоб):
+#   1. server        — C-служба (GDI Win7 x64) собирается без CRT и без предупреждений;
+#   2. windows-smoke — на Windows-раннере exe запускается и проходит smoke-тесты CLI/API/previewDir;
+#   3. tspl-linux    — юнит-тест ядра (test_core), smoke_tspl.sh (CLI + HTTP),
+#                      кросс-сборка Windows (build_win.sh) и сборка Linux (build_linux.sh);
+#   4. tspl-macos    — build_mac.sh (clang, IOKit/CoreFoundation/CUPS) и юнит-тест ядра;
+#   5. extension     — prettier (format:check), tsc + сборка WXT, проверка манифеста
+#                      и пакет для магазинов (pack:store).
 #
 # Локальные smoke-тесты под Wine (`./wine-ctl.sh start && ./wine-ctl.sh test`)
-# остаются отдельно: wine на Linux-раннере ставится медленно/нестабильно.
+# остаются отдельно (это единственный набор, не входящий в CI): wine на
+# Linux-раннере ставится медленно/нестабильно.
 # Windows-job проверяет реальный запуск exe, previewDir → BMP, HTTP API,
 # config/qrModulePx и CLI-демо, без физического принтера.
 
