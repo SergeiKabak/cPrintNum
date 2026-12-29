@@ -45,7 +45,12 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
+#include <dirent.h>
 #include <errno.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 #include <stdio.h>
@@ -1867,6 +1872,494 @@ static void send_config_api(pn_socket_t s, int status) {
     send_json(s, status, g_json);
 }
 
+// ============================================================
+// macOS / POSIX: автозагрузка (launchd) и автообновление расширения
+// ============================================================
+
+#ifndef _WIN32
+
+static int pn_manifest_exists(const char *dir) {
+    char path[PATH_CAP * 2];
+    char buf[4096];
+    join_path(path, sizeof(path), dir, "manifest.json");
+    if (read_text_file(path, buf, sizeof(buf)) != 0) return 0;
+    return strstr(buf, "PrintNum") != NULL;
+}
+
+static int pn_exe_path(char *out, size_t cap) {
+#ifdef __APPLE__
+    char buf[PATH_CAP];
+    uint32_t sz = (uint32_t)sizeof(buf);
+    char resolved[PATH_CAP];
+    if (_NSGetExecutablePath(buf, &sz) != 0) return -1;
+    if (realpath(buf, resolved)) str_copy(out, cap, resolved);
+    else str_copy(out, cap, buf);
+    return 0;
+#else
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
+    if (n <= 0) return -1;
+    out[n] = 0;
+    return 0;
+#endif
+}
+
+static void pn_dirname(char *path) {
+    char *slash = strrchr(path, '/');
+    if (slash == path) slash[1] = 0;
+    else if (slash) *slash = 0;
+}
+
+static char *pn_read_whole_file(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    long sz;
+    char *buf;
+    size_t got;
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    sz = ftell(f);
+    if (sz < 0 || sz > 8 * 1024 * 1024) { fclose(f); return NULL; }
+    rewind(f);
+    buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[got] = 0;
+    if (out_len) *out_len = got;
+    return buf;
+}
+
+static int pn_read_json_string(const char **pp, char *out, size_t cap) {
+    const char *p = *pp;
+    size_t n = 0;
+    if (*p != '"') return 0;
+    p++;
+    while (*p && *p != '"') {
+        char ch = *p++;
+        if (ch == '\\') {
+            if (!*p) break;
+            ch = *p++;
+            if (ch == 'n') ch = '\n';
+            else if (ch == 'r') ch = '\r';
+            else if (ch == 't') ch = '\t';
+        }
+        if (n + 1 < cap) out[n++] = ch;
+    }
+    if (*p != '"') return 0;
+    out[n] = 0;
+    *pp = p + 1;
+    return 1;
+}
+
+static int pn_extension_dir_from_prefs_file(const char *prefs_path,
+                                            char *out, size_t cap) {
+    char *text = pn_read_whole_file(prefs_path, NULL);
+    const char *p;
+    if (!text) return 0;
+    p = text;
+    while ((p = strstr(p, "\"path\"")) != NULL) {
+        const char *q = p + 6;
+        char cand[PATH_CAP];
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q != ':') { p = q; continue; }
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (!pn_read_json_string(&q, cand, sizeof(cand))) {
+            p = q;
+            continue;
+        }
+        p = q;
+        if (strstr(cand, "/Extensions/")) continue;
+        if (pn_manifest_exists(cand)) {
+            str_copy(out, cap, cand);
+            free(text);
+            return 1;
+        }
+    }
+    free(text);
+    return 0;
+}
+
+static int pn_find_extension_dir(char *out, size_t cap) {
+    const char *env = getenv("PRINTNUM_EXTENSION_DIR");
+    char exe[PATH_CAP];
+    char cand[PATH_CAP * 2];
+    if (env && env[0] && pn_manifest_exists(env)) {
+        str_copy(out, cap, env);
+        return 0;
+    }
+    if (pn_exe_path(exe, sizeof(exe)) == 0) {
+        pn_dirname(exe);
+        join_path(cand, sizeof(cand), exe, "extension");
+        if (pn_manifest_exists(cand)) { str_copy(out, cap, cand); return 0; }
+        join_path(cand, sizeof(cand), exe, "../extension");
+        if (pn_manifest_exists(cand)) { str_copy(out, cap, cand); return 0; }
+    }
+#ifdef __APPLE__
+    {
+        const char *home = getenv("HOME");
+        static const char *suffixes[] = {
+            "/Library/Application Support/Google/Chrome",
+            "/Library/Application Support/Chromium",
+            "/Library/Application Support/Microsoft Edge",
+            "/Library/Application Support/Supermium",
+            "/Library/Application Support/com.operasoftware.Opera"
+        };
+        if (home && home[0]) {
+            for (size_t si = 0; si < sizeof(suffixes) / sizeof(suffixes[0]); si++) {
+                char base[PATH_CAP];
+                DIR *bd;
+                struct dirent *de;
+                str_copy(base, sizeof(base), home);
+                str_append(base, sizeof(base), suffixes[si]);
+                bd = opendir(base);
+                if (!bd) continue;
+                while ((de = readdir(bd)) != NULL) {
+                    char prof[PATH_CAP];
+                    char pref[PATH_CAP * 2];
+                    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                        continue;
+                    join_path(prof, sizeof(prof), base, de->d_name);
+                    join_path(pref, sizeof(pref), prof, "Preferences");
+                    if (pn_extension_dir_from_prefs_file(pref, out, cap)) {
+                        closedir(bd);
+                        return 0;
+                    }
+                    join_path(pref, sizeof(pref), prof, "Secure Preferences");
+                    if (pn_extension_dir_from_prefs_file(pref, out, cap)) {
+                        closedir(bd);
+                        return 0;
+                    }
+                }
+                closedir(bd);
+            }
+        }
+    }
+#endif
+    return -1;
+}
+
+static void pn_sh_quote(char *out, size_t cap, const char *s) {
+    str_copy(out, cap, "'");
+    for (; *s && strlen(out) + 5 < cap; s++) {
+        if (*s == '\'') str_append(out, cap, "'\\''");
+        else str_append_char(out, cap, *s);
+    }
+    str_append(out, cap, "'");
+}
+
+static int pn_system_status(const char *cmd) {
+    int rc = system(cmd);
+    if (rc < 0) return -1;
+#ifndef _WIN32
+    if (WIFEXITED(rc)) return WEXITSTATUS(rc);
+    return -1;
+#else
+    return rc;
+#endif
+}
+
+static int pn_remove_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                char child[PATH_CAP * 2];
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                    continue;
+                join_path(child, sizeof(child), path, de->d_name);
+                pn_remove_tree(child);
+            }
+            closedir(d);
+        }
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+    return 0;
+}
+
+static int pn_copy_tree(const char *src, const char *dst) {
+    struct stat st;
+    if (lstat(src, &st) != 0) return -1;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d;
+        struct dirent *de;
+        if (mkdir_p(dst) != 0) return -1;
+        d = opendir(src);
+        if (!d) return -1;
+        while ((de = readdir(d)) != NULL) {
+            char s_path[PATH_CAP * 2], d_path[PATH_CAP * 2];
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                continue;
+            join_path(s_path, sizeof(s_path), src, de->d_name);
+            join_path(d_path, sizeof(d_path), dst, de->d_name);
+            if (pn_copy_tree(s_path, d_path) != 0) {
+                closedir(d);
+                return -1;
+            }
+        }
+        closedir(d);
+        return 0;
+    }
+    if (S_ISREG(st.st_mode)) {
+        FILE *in = fopen(src, "rb");
+        FILE *out;
+        char buf[8192];
+        size_t n;
+        if (!in) return -1;
+        out = fopen(dst, "wb");
+        if (!out) { fclose(in); return -1; }
+        while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+            if (fwrite(buf, 1, n, out) != n) {
+                fclose(in); fclose(out); return -1;
+            }
+        }
+        if (fclose(in) != 0 || fclose(out) != 0) return -1;
+        chmod(dst, st.st_mode & 0777);
+        return 0;
+    }
+    return 0;
+}
+
+static int pn_update_version_valid(const char *v) {
+    size_t i, n = strlen(v);
+    if (n < 1 || n > 64) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)v[i];
+        int alpha = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                    (c >= 'a' && c <= 'z');
+        if (i == 0) { if (!alpha) return 0; }
+        else if (!alpha && c != '.' && c != '_' && c != '-') return 0;
+    }
+    return 1;
+}
+
+static int pn_update_url_valid(const char *u) {
+    const char *prefix = "https://github.com/SergeiKabak/cPrintNum/releases/download/";
+    size_t plen = strlen(prefix), n = strlen(u), i;
+    if (n <= plen || n > 512) return 0;
+    if (strncmp(u, prefix, plen) != 0) return 0;
+    for (i = plen; i < n; i++) {
+        unsigned char c = (unsigned char)u[i];
+        int ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                 (c >= 'a' && c <= 'z') ||
+                 strchr("._-/%?~#&=+", (int)c) != NULL;
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+static int pn_update_extension_posix(const char *version, const char *url,
+                                     char *err, size_t errcap) {
+    char ext_dir[PATH_CAP];
+    char url_buf[600];
+    char tmp_dir[PATH_CAP];
+    char zip_path[PATH_CAP * 2];
+    char extract_dir[PATH_CAP * 2];
+    char manifest[PATH_CAP * 2];
+    char staging[PATH_CAP * 2];
+    char backup[PATH_CAP * 2];
+    char q1[PATH_CAP * 2], q2[PATH_CAP * 2];
+    char cmd[PATH_CAP * 6];
+    struct stat st;
+    char *slash;
+    int rc;
+
+    if (!pn_update_version_valid(version)) {
+        if (err && errcap) str_copy(err, errcap, "bad version");
+        return -1;
+    }
+    if (url && url[0]) {
+        if (!pn_update_url_valid(url)) {
+            if (err && errcap) str_copy(err, errcap, "bad url");
+            return -1;
+        }
+        str_copy(url_buf, sizeof(url_buf), url);
+    } else {
+        snprintf(url_buf, sizeof(url_buf),
+                 "https://github.com/SergeiKabak/cPrintNum/releases/download/v%s/printnum-extension-%s.zip",
+                 version, version);
+        if (!pn_update_url_valid(url_buf)) {
+            if (err && errcap) str_copy(err, errcap, "bad version");
+            return -1;
+        }
+    }
+
+    if (pn_find_extension_dir(ext_dir, sizeof(ext_dir)) != 0) {
+        if (err && errcap) str_copy(err, errcap, "extension dir not found");
+        return -1;
+    }
+    log_line("update-extension: starting");
+
+    snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/printnum-update-%ld",
+             (long)getpid());
+    pn_remove_tree(tmp_dir);
+    if (mkdir(tmp_dir, 0700) != 0) {
+        if (err && errcap) str_copy(err, errcap, "tmp dir failed");
+        return -1;
+    }
+    join_path(zip_path, sizeof(zip_path), tmp_dir, "extension.zip");
+    join_path(extract_dir, sizeof(extract_dir), tmp_dir, "extract");
+
+    pn_sh_quote(q1, sizeof(q1), zip_path);
+    pn_sh_quote(q2, sizeof(q2), url_buf);
+    snprintf(cmd, sizeof(cmd),
+             "/usr/bin/curl -fsSL --max-time 120 -o %s %s >/dev/null 2>&1",
+             q1, q2);
+    rc = pn_system_status(cmd);
+    if (rc != 0 || stat(zip_path, &st) != 0 || st.st_size < 1000) {
+        if (err && errcap) str_copy(err, errcap, "download failed");
+        pn_remove_tree(tmp_dir);
+        return -1;
+    }
+
+    if (mkdir_p(extract_dir) != 0) {
+        if (err && errcap) str_copy(err, errcap, "mkdir failed");
+        pn_remove_tree(tmp_dir);
+        return -1;
+    }
+    pn_sh_quote(q1, sizeof(q1), zip_path);
+    pn_sh_quote(q2, sizeof(q2), extract_dir);
+    snprintf(cmd, sizeof(cmd),
+             "/usr/bin/unzip -q -o %s -d %s >/dev/null 2>&1", q1, q2);
+    rc = pn_system_status(cmd);
+    if (rc != 0) {
+        if (err && errcap) str_copy(err, errcap, "unzip failed");
+        pn_remove_tree(tmp_dir);
+        return -1;
+    }
+
+    join_path(manifest, sizeof(manifest), extract_dir, "manifest.json");
+    if (stat(manifest, &st) != 0) {
+        if (err && errcap) str_copy(err, errcap, "manifest not found");
+        pn_remove_tree(tmp_dir);
+        return -1;
+    }
+
+    str_copy(staging, sizeof(staging), ext_dir);
+    slash = strrchr(staging, '/');
+    if (!slash) {
+        if (err && errcap) str_copy(err, errcap, "bad extension path");
+        pn_remove_tree(tmp_dir);
+        return -1;
+    }
+    *slash = 0;
+    snprintf(staging + strlen(staging), sizeof(staging) - strlen(staging),
+             "/extension.new-%ld", (long)getpid());
+    snprintf(backup + 0, sizeof(backup), "%s", staging);
+    slash = strrchr(backup, '/');
+    if (slash) {
+        snprintf(slash + 1, sizeof(backup) - (size_t)(slash + 1 - backup),
+                 "extension.old-%ld", (long)getpid());
+    }
+
+    pn_remove_tree(staging);
+    pn_remove_tree(backup);
+    if (pn_copy_tree(extract_dir, staging) != 0) {
+        if (err && errcap) str_copy(err, errcap, "staging failed");
+        pn_remove_tree(staging);
+        pn_remove_tree(tmp_dir);
+        return -1;
+    }
+
+    if (rename(ext_dir, backup) != 0) {
+        if (err && errcap) str_copy(err, errcap, "backup failed");
+        pn_remove_tree(staging);
+        pn_remove_tree(tmp_dir);
+        return -1;
+    }
+    if (rename(staging, ext_dir) != 0) {
+        rename(backup, ext_dir);
+        pn_remove_tree(staging);
+        pn_remove_tree(tmp_dir);
+        if (err && errcap) str_copy(err, errcap, "replace failed");
+        return -1;
+    }
+    pn_remove_tree(backup);
+    pn_remove_tree(tmp_dir);
+    log_line("update-extension: OK");
+    return 0;
+}
+
+#ifdef __APPLE__
+static void pn_mac_plist_path(char *out, size_t cap) {
+    const char *home = getenv("HOME");
+    str_copy(out, cap, home ? home : "");
+    str_append(out, cap, "/Library/LaunchAgents/com.printnum.service.plist");
+}
+
+static int pn_mac_autostart_installed(void) {
+    char path[PATH_CAP];
+    struct stat st;
+    pn_mac_plist_path(path, sizeof(path));
+    return stat(path, &st) == 0;
+}
+
+static void pn_xml_escape(char *out, size_t cap, const char *s) {
+    out[0] = 0;
+    for (; *s; s++) {
+        if (*s == '&') str_append(out, cap, "&amp;");
+        else if (*s == '<') str_append(out, cap, "&lt;");
+        else if (*s == '>') str_append(out, cap, "&gt;");
+        else if (*s == '"') str_append(out, cap, "&quot;");
+        else str_append_char(out, cap, *s);
+    }
+}
+
+static int pn_mac_autostart_install(char *out_path, size_t cap) {
+    char exe[PATH_CAP];
+    char plist[PATH_CAP];
+    char dir[PATH_CAP];
+    char esc[PATH_CAP * 2];
+    char xml[8192];
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return -1;
+    if (pn_exe_path(exe, sizeof(exe)) != 0) return -1;
+    pn_mac_plist_path(plist, sizeof(plist));
+    str_copy(dir, sizeof(dir), plist);
+    pn_dirname(dir);
+    if (mkdir_p(dir) != 0) return -1;
+    pn_xml_escape(esc, sizeof(esc), exe);
+    snprintf(xml, sizeof(xml),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n<dict>\n"
+        "  <key>Label</key><string>com.printnum.service</string>\n"
+        "  <key>ProgramArguments</key>\n  <array>\n"
+        "    <string>%s</string>\n"
+        "    <string>--service</string>\n"
+        "  </array>\n"
+        "  <key>RunAtLoad</key><true/>\n"
+        "  <key>StandardOutPath</key><string>/tmp/printnum-mac.out.log</string>\n"
+        "  <key>StandardErrorPath</key><string>/tmp/printnum-mac.err.log</string>\n"
+        "</dict>\n</plist>\n", esc);
+    if (write_text_file(plist, xml) != 0) return -1;
+    if (out_path && cap) str_copy(out_path, cap, plist);
+    return 0;
+}
+
+static int pn_mac_autostart_uninstall(void) {
+    char plist[PATH_CAP];
+    char q[PATH_CAP * 2];
+    char cmd[PATH_CAP * 3];
+    pn_mac_plist_path(plist, sizeof(plist));
+    pn_sh_quote(q, sizeof(q), plist);
+    snprintf(cmd, sizeof(cmd),
+             "/bin/launchctl bootout gui/%ld/com.printnum.service >/dev/null 2>&1; "
+             "/bin/launchctl unload -w %s >/dev/null 2>&1",
+             (long)getuid(), q);
+    (void)system(cmd);
+    unlink(plist);
+    return pn_mac_autostart_installed() ? -1 : 0;
+}
+#endif
+
+#endif /* !_WIN32 */
+
 static void handle_request(pn_socket_t s, Request *r) {
     if (r->method == M_OPTIONS) {
         send_response(s, 204, "text/plain", "", 0);
@@ -1929,6 +2422,10 @@ static void handle_request(pn_socket_t s, Request *r) {
         if (strcmp(r->path, "/service") == 0) {
 #ifdef _WIN32
             send_json(s, 200, pn_task_exists()
+                ? "{\"installed\": true}"
+                : "{\"installed\": false}");
+#elif defined(__APPLE__)
+            send_json(s, 200, pn_mac_autostart_installed()
                 ? "{\"installed\": true}"
                 : "{\"installed\": false}");
 #else
@@ -2103,6 +2600,44 @@ static void handle_request(pn_socket_t s, Request *r) {
             }
             return;
         }
+        if (strcmp(r->path, "/update/extension") == 0) {
+#ifndef _WIN32
+            char version[80];
+            char url[600];
+            char err[256];
+            Jb jb;
+            version[0] = 0;
+            url[0] = 0;
+            err[0] = 0;
+            if (!json_str(r->body, "version", version, sizeof(version)) ||
+                !pn_update_version_valid(version)) {
+                send_json(s, 400, "{\"error\": \"bad version\"}");
+                return;
+            }
+            if (json_str(r->body, "url", url, sizeof(url)) && url[0] &&
+                !pn_update_url_valid(url)) {
+                send_json(s, 400, "{\"error\": \"bad url\"}");
+                return;
+            }
+            if (pn_update_extension_posix(version, url[0] ? url : NULL,
+                                          err, sizeof(err)) != 0) {
+                jb_init(&jb, g_json, sizeof(g_json));
+                jb_puts(&jb, "{\"error\":");
+                jb_put_json_str(&jb, err[0] ? err : "update failed");
+                jb_puts(&jb, "}");
+                send_json(s, 500, g_json);
+                return;
+            }
+            jb_init(&jb, g_json, sizeof(g_json));
+            jb_puts(&jb, "{\"ok\": true, \"version\":");
+            jb_put_json_str(&jb, version);
+            jb_puts(&jb, "}");
+            send_json(s, 200, g_json);
+#else
+            send_json(s, 501, "{\"error\": \"not implemented\"}");
+#endif
+            return;
+        }
         if (strcmp(r->path, "/service/install") == 0) {
 #ifdef _WIN32
             char path[256];
@@ -2118,6 +2653,21 @@ static void handle_request(pn_socket_t s, Request *r) {
                 str_append(body, sizeof(body), "\"}");
                 send_json(s, 200, body);
             }
+#elif defined(__APPLE__)
+            {
+                char path[PATH_CAP];
+                Jb jb;
+                path[0] = 0;
+                if (pn_mac_autostart_install(path, sizeof(path)) != 0) {
+                    send_json(s, 500, "{\"error\": \"ошибка установки\"}");
+                    return;
+                }
+                jb_init(&jb, g_json, sizeof(g_json));
+                jb_puts(&jb, "{\"ok\": true, \"path\":");
+                jb_put_json_str(&jb, path);
+                jb_puts(&jb, "}");
+                send_json(s, 200, g_json);
+            }
 #else
             send_json(s, 200, "{\"ok\": true}");
 #endif
@@ -2126,6 +2676,11 @@ static void handle_request(pn_socket_t s, Request *r) {
         if (strcmp(r->path, "/service/uninstall") == 0) {
 #ifdef _WIN32
             if (!pn_task_uninstall()) {
+                send_json(s, 500, "{\"error\": \"ошибка удаления\"}");
+                return;
+            }
+#elif defined(__APPLE__)
+            if (pn_mac_autostart_uninstall() != 0) {
                 send_json(s, 500, "{\"error\": \"ошибка удаления\"}");
                 return;
             }

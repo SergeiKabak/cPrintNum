@@ -32,6 +32,8 @@ export type UpdateInfo = {
   error?: string;
   /** Ошибка последней попытки автоустановки (если она была). */
   applyError?: string;
+  /** Версия, файлы которой уже успешно заменены (защита от повторного цикла). */
+  appliedVersion?: string;
 };
 
 function cleanUrl(value: unknown): string | undefined {
@@ -168,14 +170,19 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo> {
       : undefined;
     const extensionZipUrl = cleanUrl(json?.extensionZipUrl) || derivedZip;
 
+    // Если файлы этой версии уже успешно заменены (appliedVersion), не
+    // предлагаем и не запускаем установку повторно до появления новой версии.
+    const alreadyApplied = stored?.appliedVersion === latest ? latest : undefined;
+    const available = isNewerVersion(latest, current) && !alreadyApplied;
     const info: UpdateInfo = {
       current,
       latest,
-      available: isNewerVersion(latest, current),
+      available,
       ...(cleanUrl(json?.releaseUrl) ? { releaseUrl: cleanUrl(json?.releaseUrl) } : {}),
       ...(cleanUrl(json?.downloadUrl) ? { downloadUrl: cleanUrl(json?.downloadUrl) } : {}),
       ...(extensionZipUrl ? { extensionZipUrl } : {}),
       ...(cleanText(json?.notes) ? { notes: cleanText(json?.notes) } : {}),
+      ...(alreadyApplied ? { appliedVersion: alreadyApplied } : {}),
       checkedAt: now,
     };
     await chrome.storage.local.set({ [UPDATE_INFO_KEY]: info });

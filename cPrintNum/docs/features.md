@@ -15,8 +15,10 @@
 | Перехват ответов Ozon по декларативным правилам | `ozonRules.ts`, `rules.json` с GitHub Pages |
 | Проверка должников и блокировка выдачи | `debtorWatch`, `giveoutGuard`, локальная база должников |
 | Блокировка приёмки чужих отправлений | `foreignGuard`: `Entity/Find` → `full-info` (`entitySubType=ArticlePosting`) → `destinationPlaceName` |
-| Автозагрузка службы | задача Планировщика задач Windows `PrintNum` (`ONSTART`, fallback `ONLOGON`), `POST /service/install` |
-| Автообновление распакованного расширения | `POST /update/extension` + `scripts/update-extension.ps1`: скачивание `printnum-extension-<ver>.zip`, замена файлов в папке текущего расширения |
+| Автозагрузка службы (Windows) | задача Планировщика задач Windows `PrintNum` (`ONSTART`, fallback `ONLOGON`), `POST /service/install` |
+| Автозагрузка службы (macOS) | LaunchAgent `~/Library/LaunchAgents/com.printnum.service.plist`, `RunAtLoad` (запуск при входе в систему), `POST /service/install` |
+| Автообновление распакованного расширения | `POST /update/extension`: Windows — `scripts/update-extension.ps1`; macOS — нативно `curl` + `unzip`, замена файлов в папке текущего расширения; кнопка в popup |
+| Защита автообновления от повтора | `appliedVersion` в `updateInfo`: после успешной замены файлов та же версия повторно не ставится |
 | Обновление правил и проверка версии | `rulesStore.ts`, `updateCheck.ts`, баннер в popup |
 
 ## 2. COM-сканер штрихкодов (экспериментальная фича)
@@ -129,3 +131,18 @@
    - поддержка TSPL-службой (`src/main.c`) или явная пометка, что COM-сканер
      доступен только в GDI-службе;
    - fallback для HID-сканера через Raw Input, если C750 нельзя перевести в COM.
+
+## 4. Нативная macOS-реализация
+
+Добавлено в `src/main.c` (сборка `dist/printnum-mac`):
+- `GET /service` проверяет наличие `~/Library/LaunchAgents/com.printnum.service.plist`;
+- `POST /service/install` создаёт LaunchAgent с `ProgramArguments = [<путь к printnum-mac>, --service]` и `RunAtLoad=true`;
+- `POST /service/uninstall` выгружает/удаляет LaunchAgent;
+- `POST /update/extension` валидирует `version`/GitHub URL, скачивает `printnum-extension-<ver>.zip` через `/usr/bin/curl`, распаковывает через `/usr/bin/unzip`, проверяет `manifest.json` и атомарно заменяет папку расширения (backup + rollback);
+- поиск папки расширения: `PRINTNUM_EXTENSION_DIR` (для отладки), рядом с бинарником (`extension/`), затем по профилям Chrome/Chromium/Edge/Supermium/Opera в `~/Library/Application Support/...`;
+- `updateCheck` сохраняет `appliedVersion`, чтобы после успешной замены не запускать установку по кругу до выхода новой версии.
+
+Проверено на macOS (нативная служба `dist/printnum-mac`, без Wine):
+- `/service/install` создаёт plist, `/service/uninstall` удаляет;
+- `/update/extension` скачал реальный архив `v2.5.8`, заменил файлы в тестовой папке расширения;
+- popup: баннер «Доступна версия 2.5.9» → «Обновить автоматически» → один вызов обновления → перезагрузка расширения → повторный запуск не запускает обновление заново.

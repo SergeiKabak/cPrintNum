@@ -54,9 +54,22 @@ export default defineBackground({
       const info = await checkForUpdate(force);
       applyUpdateBadge(info);
 
-      if (autoApply && info.available && !info.applyError) {
+      if (autoApply && info.available && !info.applyError && info.appliedVersion !== info.latest) {
         const result = await applyExtensionUpdate(info);
         if (result.ok) {
+          // Помечаем версию применённой, чтобы до перезагрузки расширения
+          // не запустить установку повторно по тому же stored updateInfo.
+          try {
+            const done: UpdateInfo = {
+              ...info,
+              available: false,
+              appliedVersion: info.latest,
+            };
+            delete done.applyError;
+            await chrome.storage.local.set({ [UPDATE_INFO_KEY]: done });
+          } catch {
+            // ignore
+          }
           // Даём ответу дойти до popup, затем перезагружаем расширение,
           // чтобы Chrome подхватил новые файлы с диска.
           setTimeout(() => {
@@ -206,7 +219,11 @@ export default defineBackground({
             return;
           }
           try {
-            const cleared: UpdateInfo = { ...info };
+            const cleared: UpdateInfo = {
+              ...info,
+              available: false,
+              appliedVersion: info.latest,
+            };
             delete cleared.applyError;
             await chrome.storage.local.set({ [UPDATE_INFO_KEY]: cleared });
           } catch {
