@@ -1994,7 +1994,6 @@ static int pn_find_extension_dir(char *out, size_t cap) {
         join_path(cand, sizeof(cand), exe, "../extension");
         if (pn_manifest_exists(cand)) { str_copy(out, cap, cand); return 0; }
     }
-#ifdef __APPLE__
     {
         const char *home = getenv("HOME");
         static const char *suffixes[] = {
@@ -2034,7 +2033,6 @@ static int pn_find_extension_dir(char *out, size_t cap) {
             }
         }
     }
-#endif
     return -1;
 }
 
