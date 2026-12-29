@@ -3,7 +3,7 @@
 Документ отвечает на три вопроса: **что уже работает**, **что делаем дальше**,
 **что лежит в бэклоге и почему пока не сделано**.
 
-- Текущая версия: **v2.5.8** (тег `v2.5.8`, релиз опубликован)
+- Текущая версия: **v2.6.0** (тег `v2.6.0`)
 - В работе: следующий цикл (см. §2.12)
 - Репозиторий и CI/CD: <https://github.com/SergeiKabak/cPrintNum>
 - Страницы для операторов: <https://sergeikabak.github.io/cPrintNum/>
@@ -196,7 +196,15 @@ capture-фазе, держит баннер, перепроверяет DOM на
 - [x] GDI: `/status-printer` и печать больше не считают USB-принтер оффлайн из-за флага `WORK_OFFLINE` (ориентир — `PRINTER_STATUS_*`);
 - [x] версия в `extension/package.json` поднята до 2.5.8.
 
-### 2.12. Что дальше (2.3.0, кандидаты)
+### 2.12. Версия 2.6.0 — выпущено
+
+- [x] автообновление распакованного расширения через локальную службу (`POST /update/extension`, Windows helper `update-extension.ps1`, macOS нативно `curl`+`unzip`), кнопка «Обновить автоматически» в popup и защита от повторного цикла (`appliedVersion`);
+- [x] автозагрузка службы: Windows — задача Планировщика задач `PrintNum` (`ONSTART`, fallback `ONLOGON`), macOS — LaunchAgent `com.printnum.service` (`RunAtLoad`);
+- [x] нативная macOS-реализация `/service/install|uninstall` и `/update/extension` в `src/main.c`;
+- [x] правки `foreignGuard`: проверка `Entity/Find` и точный `Entity/full-info` с `entitySubType=ArticlePosting&imageSize=800`;
+- [x] версия в `extension/package.json` поднята до 2.6.0.
+
+### 2.13. Что дальше (кандидаты)
 
 - [ ] блокировка «Провести оплату» по факту долга из Ozon (`allPrepaid:false`
       + сумма), а не только по локальной базе;
