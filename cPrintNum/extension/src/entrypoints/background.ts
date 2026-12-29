@@ -47,10 +47,7 @@ export default defineBackground({
      * Проверка новой версии, бейдж NEW и (если есть локальная служба с
      * update-extension.ps1) автоматическая замена файлов расширения.
      */
-    const runUpdateCheck = async (
-      force: boolean,
-      autoApply = true,
-    ): Promise<UpdateInfo> => {
+    const runUpdateCheck = async (force: boolean, autoApply = true): Promise<UpdateInfo> => {
       const info = await checkForUpdate(force);
       applyUpdateBadge(info);
 
