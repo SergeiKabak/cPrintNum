@@ -374,14 +374,9 @@ PrintNum-<версия>-windows.zip
 |---|---|
 | `%APPDATA%\PrintNum\config.json` | настройки |
 | `%APPDATA%\PrintNum\log.txt` | лог (UTF-8, append): запуск, ошибки печати, bind, конфиг |
-| `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\PrintNum.cmd` | автозагрузка (создаётся `/service/install`) |
+| Планировщик задач Windows: задача `PrintNum` | автозагрузка (создаётся `/service/install`); триггер `ONSTART`, при отказе Windows — `ONLOGON` |
 
-`PrintNum.cmd` содержит:
-
-```bat
-@echo off
-start "" /min "<путь к exe>" --service
-```
+Старый `Startup\PrintNum.cmd` больше не создаётся; если он остался от прежней версии, `/service/install` его удаляет.
 
 ### 3.7. API-контракт (полный, проверен на живой службе)
 
@@ -409,6 +404,7 @@ Access-Control-Allow-Headers: Content-Type
 | POST | `/print-barcode` | `{"text":"ii19382868529"}` | `200` `OK` | `400` `no text` / `non-ascii`; `503` как выше; `500` `print failed` |
 | POST | `/service/install` | `{}` (тело не читается) | `200` `{"ok": true, "path": "..."}` | `500` `{"error":"ошибка установки"}` |
 | POST | `/service/uninstall` | `{}` | `200` `{"ok": true}` | `500` `{"error":"ошибка удаления"}` |
+| POST | `/update/extension` | `{"version":"2.6.0","url":"https://github.com/SergeiKabak/cPrintNum/releases/download/v2.6.0/printnum-extension-2.6.0.zip"}` (`url` необязателен) | `200` `{"ok": true, "version": "2.6.0"}` | `400` `bad version` / `bad url`; `500` `{"error":"..."}` |
 | OPTIONS | любой | — | `204`, пустое тело | — |
 | * | неизвестный путь | — | — | `404` `{"error": "not found"}` |
 
@@ -789,11 +785,13 @@ gcc -O2 -Wall -Wextra -Werror -Isrc src/qr.c src/canvas.c src/tspl.c tests/test_
 sh tests/smoke_tspl.sh
 ```
 
-**Ограничения:**
+**Автозагрузка и обновление:**
 
-- `POST /service/install|uninstall` и `GET /service` — **заглушки**: реальная
-  автозагрузка/установка службы (Windows SCM, macOS launchd) не реализована;
-  ответы `{"ok":true}` / `{"installed":false}`.
+- Windows: `POST /service/install` создаёт задачу Планировщика задач `PrintNum` (при запуске, fallback при входе); macOS: LaunchAgent `com.printnum.service` (`RunAtLoad`);
+- `GET /service` проверяет наличие задачи/plist, `POST /service/uninstall` удаляет;
+- `POST /update/extension` на macOS скачивает и атомарно заменяет файлы расширения (на Windows TSPL-сборке endpoint пока не реализован — используйте GDI-службу).
+
+**Ограничения:**
 - **Физическая проверка на принтере IP-802BT ещё не проводилась**: проверены
   только структура TSPL-потока, PBM-предпросмотр, сборка под Windows/macOS и
   HTTP/CLI smoke с заглушкой транспорта; полярность, геометрия и реальная
@@ -866,11 +864,14 @@ cat /tmp/label.tspl   # должно быть: SIZE 43 mm, 25 mm / GAP 3 mm, 0 m
 **Конфиг** лежит в `~/Library/Application Support/PrintNum/config.json`
 (переопределяется переменной `PRINTNUM_CONFIG_DIR`).
 
-**Ограничения на macOS:**
+**Автозагрузка и автообновление на macOS:**
 
-- `POST /service/install|uninstall` и `GET /service` — **заглушки**
-  (нет реальной автозагрузки через `launchd`); ответы `{"ok":true}` /
-  `{"installed":false}`.
+- `POST /service/install` создаёт `~/Library/LaunchAgents/com.printnum.service.plist` (`RunAtLoad=true`, запуск при входе пользователя); `GET /service` проверяет plist, `POST /service/uninstall` удаляет;
+- `POST /update/extension` нативно скачивает `printnum-extension-<ver>.zip` через `/usr/bin/curl`, распаковывает `/usr/bin/unzip` и атомарно заменяет папку расширения (backup/rollback);
+- папка расширения ищется в `PRINTNUM_EXTENSION_DIR`, рядом с бинарником (`extension/`) или по профилям Chrome/Chromium/Edge/Supermium/Opera в `~/Library/Application Support/...`;
+- для запуска сервера до входа пользователя нужен системный LaunchDaemon (не реализован; LaunchAgent работает после входа).
+
+**Ограничения на macOS:**
 - Прямой USB-транспорт через `IOKit WritePipe` работает для интерфейсов
   класса Printer (`bInterfaceClass == 7`). Для vendor-specific устройств
   (как IPRT LABELPrinter, `bDeviceClass = 0`) используется CUPS-очередь:
