@@ -13,7 +13,7 @@ const DEFAULT_PORT = "5000";
 
 const PORT = import.meta.env.VITE_PRINTNUM_PORT || DEFAULT_PORT;
 
-const API_BASE = `http://127.0.0.1:${PORT}`;
+export const API_BASE = `http://127.0.0.1:${PORT}`;
 
 export const sendServer = {
   get: async (domain = API_BASE, endpoint = "") => fetch(`${domain}/${endpoint}`),

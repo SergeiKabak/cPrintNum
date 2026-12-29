@@ -1,9 +1,10 @@
 /**
  * Баннер новой версии расширения + ручная проверка обновлений.
  *
- * Само расширение (установленное распаковкой / из GitHub Releases) не может
- * заменить свои файлы. Кнопка открывает ссылку на скачивание/релиз из
- * `latest.json`; для Chrome Web Store обновление ставит сам браузер.
+ * Автообновление выполняется через локальную службу PrintNum: она скачивает
+ * printnum-extension-*.zip и заменяет файлы текущего распакованного расширения
+ * (через helper update-extension.ps1). Для Chrome Web Store обновление ставит
+ * сам браузер; там автообновление через службу не используется.
  */
 
 declare const chrome: any;
@@ -18,6 +19,9 @@ export default function UpdateBanner() {
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [checking, setChecking] = useState(false);
   const [justChecked, setJustChecked] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [applied, setApplied] = useState(false);
+  const [applyError, setApplyError] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -83,6 +87,26 @@ export default function UpdateBanner() {
     }
   };
 
+  const applyUpdate = () => {
+    setApplying(true);
+    setApplyError(null);
+    setApplied(false);
+    try {
+      chrome.runtime.sendMessage({ action: "applyUpdate" }, (response: any) => {
+        void chrome.runtime.lastError;
+        setApplying(false);
+        if (response?.ok) {
+          setApplied(true);
+        } else {
+          setApplyError(response?.error || "Не удалось обновить расширение");
+        }
+      });
+    } catch (err) {
+      setApplying(false);
+      setApplyError(String(err));
+    }
+  };
+
   if (info?.available) {
     return (
       <div className="flex flex-col gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3">
@@ -101,20 +125,39 @@ export default function UpdateBanner() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={openDownload}
-            className="h-8 flex-1 rounded-md bg-amber-600 px-3 text-xs font-semibold text-white hover:bg-amber-700 focus:outline-none focus:ring-2 focus:ring-ring"
+            onClick={applyUpdate}
+            disabled={applying || applied}
+            className="h-8 flex-1 rounded-md bg-amber-600 px-3 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-60 focus:outline-none focus:ring-2 focus:ring-ring"
           >
-            Скачать обновление
+            {applying
+              ? "Обновляю файлы…"
+              : applied
+                ? "Готово, перезагружаю…"
+                : "Обновить автоматически"}
+          </button>
+          <button
+            type="button"
+            onClick={openDownload}
+            className="h-8 rounded-md border border-amber-500/40 px-2.5 text-xs text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
+            title="Скачать архив или установщик вручную"
+          >
+            Вручную
           </button>
           <button
             type="button"
             onClick={() => requestCheck(true)}
-            disabled={checking}
+            disabled={checking || applying}
             className="h-8 rounded-md border border-amber-500/40 px-2.5 text-xs text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-50"
           >
-            {checking ? "Проверяю…" : "Проверить"}
+            {checking ? "…" : "Проверить"}
           </button>
         </div>
+        {(applyError || info.applyError) && (
+          <div className="text-[10px] leading-snug text-red-700 dark:text-red-400">
+            Автообновление не удалось: {applyError || info.applyError}. Скачайте архив вручную или
+            обновите через планировщик/службу.
+          </div>
+        )}
       </div>
     );
   }

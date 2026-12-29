@@ -332,8 +332,8 @@ export default defineUnlistedScript({
      * приёмка не должна вставать из-за нас.
      */
     const foreignDestination = async (barcode: string): Promise<string | null> => {
-      if (!foreignGuardEnabled || !pvzName || !authToken || !barcode) return null;
-      if (!/^ii\d{9,14}$/.test(barcode) && !/^\d/.test(barcode)) return null;
+      const code = barcode.trim();
+      if (!foreignGuardEnabled || !pvzName || !authToken || !code) return null;
 
       /** Обновляет токен через select-v2 (если знаем тело запроса). */
       const refreshAuth = async (): Promise<boolean> => {
@@ -361,7 +361,7 @@ export default defineUnlistedScript({
           credentials: "include",
           headers: { "Content-Type": "application/json", Authorization: authToken },
           body: JSON.stringify({
-            name: barcode,
+            name: code,
             entityType: "GRPC_ENTITY_TYPE_ARTICLE",
             isManualInput: false,
           }),
@@ -376,20 +376,24 @@ export default defineUnlistedScript({
         const name = found?.entity?.name;
         if (typeof name === "string" && name.trim()) {
           if (scanNames.size > 100) scanNames.clear();
-          scanNames.set(barcode, name.trim());
+          scanNames.set(code, name.trim());
         }
 
+        // Точный запрос, как его делает Ozon:
+        // entityId + entitySubType=ArticlePosting + entityType=Article + imageSize=800.
         const infoRes = await fetch(
-          `${ENTITY_FULL_INFO}?entityId=${encodeURIComponent(id)}&entityType=Article`,
+          `${ENTITY_FULL_INFO}?entityId=${encodeURIComponent(id)}&entitySubType=ArticlePosting&entityType=Article&imageSize=800`,
           { headers: { Authorization: authToken }, credentials: "include" },
         );
         if (infoRes.status === 401 && (await refreshAuth())) return work();
         if (!infoRes.ok) return null;
-        const info = (await infoRes.json()) as { article?: { destinationPlaceName?: string } };
-        const dest = info?.article?.destinationPlaceName;
+        const info = (await infoRes.json()) as {
+          article?: { destinationPlaceName?: string; currentPlaceName?: string };
+        };
+        const dest = info?.article?.destinationPlaceName?.trim();
         if (!dest) return null;
 
-        return dest === pvzName ? null : dest;
+        return dest === pvzName.trim() ? null : dest;
       };
 
       try {

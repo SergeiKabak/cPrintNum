@@ -1481,7 +1481,7 @@ content script отвечает `SETTINGS { scanGuard }` на `SETTINGS_REQUEST`
 1. `POST /p-api/article-tracking/Entity/Find`
    `{name: "<ШК>", entityType: "GRPC_ENTITY_TYPE_ARTICLE", isManualInput: false}`
    → `entity.id` (для отправлений поле `entityType` в ответе — `PROTON_ENTITY_TYPE_ARTICLE`);
-2. `GET /api2/article-tracking/Entity/full-info?entityId=<id>&entityType=Article`
+2. `GET /api2/article-tracking/Entity/full-info?entityId=<id>&entitySubType=ArticlePosting&entityType=Article&imageSize=800`
    → `article.destinationPlaceName` (значение `entityType` — **`Article`**, не protobuf-имя);
 3. сравнение с `store.name` из `/api2/stores/current` («МИНСК_89»).
 

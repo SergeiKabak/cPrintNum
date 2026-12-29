@@ -25,9 +25,13 @@ export type UpdateInfo = {
   available: boolean;
   releaseUrl?: string;
   downloadUrl?: string;
+  /** Прямая ссылка на printnum-extension-<ver>.zip (manifest.json в корне). */
+  extensionZipUrl?: string;
   notes?: string;
   checkedAt: number;
   error?: string;
+  /** Ошибка последней попытки автоустановки (если она была). */
+  applyError?: string;
 };
 
 function cleanUrl(value: unknown): string | undefined {
@@ -42,23 +46,45 @@ function cleanText(value: unknown, max = 500): string | undefined {
   return text ? text.slice(0, max) : undefined;
 }
 
-/** Сравнивает версии `1.2.3` (числовые части; `v`-префикс допускается). */
+/** Сравнивает версии `1.2.3` и `1.2.3-exp.1` (semver-подобно). */
 export function compareVersions(a: string, b: string): number {
-  const parse = (v: string) =>
-    v
-      .replace(/^v/i, "")
-      .split(/[.+-]/)
-      .slice(0, 3)
-      .map((part) => {
-        const n = parseInt(part, 10);
-        return Number.isFinite(n) ? n : 0;
-      });
+  const parse = (v: string) => {
+    const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-._]?(.*))?$/i.exec(v.trim());
+    const nums = m ? [Number(m[1]), Number(m[2] ?? 0), Number(m[3] ?? 0)] : [0, 0, 0];
+    const preText = (m?.[4] ?? "").trim();
+    const pre = preText ? preText.split(/[.-]/).filter(Boolean) : [];
+    return { nums, pre };
+  };
 
   const pa = parse(a);
   const pb = parse(b);
   for (let i = 0; i < 3; i++) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    const diff = (pa.nums[i] ?? 0) - (pb.nums[i] ?? 0);
     if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+
+  // 1.2.3 > 1.2.3-exp.1; обе версии без суффикса равны.
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const x = pa.pre[i];
+    const y = pb.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const nx = /^\d+$/.test(x) ? Number(x) : NaN;
+    const ny = /^\d+$/.test(y) ? Number(y) : NaN;
+    if (!Number.isNaN(nx) && !Number.isNaN(ny)) {
+      if (nx !== ny) return nx > ny ? 1 : -1;
+    } else if (!Number.isNaN(nx)) {
+      return -1; // числовой идентификатор ниже буквенного
+    } else if (!Number.isNaN(ny)) {
+      return 1;
+    } else if (x !== y) {
+      return x > y ? 1 : -1;
+    }
   }
   return 0;
 }
@@ -69,7 +95,8 @@ export function isNewerVersion(latest: string, current: string): boolean {
 
 export function getCurrentVersion(): string {
   try {
-    return String(chrome?.runtime?.getManifest?.().version || "0.0.0");
+    const manifest = chrome?.runtime?.getManifest?.();
+    return String(manifest?.version_name || manifest?.version || "0.0.0");
   } catch {
     return "0.0.0";
   }
@@ -135,12 +162,19 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo> {
       throw new Error("некорректный latest.json");
     }
 
+    const safeLatest = /^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$/.test(latest);
+    const derivedZip = safeLatest
+      ? `https://github.com/SergeiKabak/cPrintNum/releases/download/v${latest}/printnum-extension-${latest}.zip`
+      : undefined;
+    const extensionZipUrl = cleanUrl(json?.extensionZipUrl) || derivedZip;
+
     const info: UpdateInfo = {
       current,
       latest,
       available: isNewerVersion(latest, current),
       ...(cleanUrl(json?.releaseUrl) ? { releaseUrl: cleanUrl(json?.releaseUrl) } : {}),
       ...(cleanUrl(json?.downloadUrl) ? { downloadUrl: cleanUrl(json?.downloadUrl) } : {}),
+      ...(extensionZipUrl ? { extensionZipUrl } : {}),
       ...(cleanText(json?.notes) ? { notes: cleanText(json?.notes) } : {}),
       checkedAt: now,
     };

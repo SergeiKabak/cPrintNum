@@ -853,7 +853,7 @@ static BOOL printer_online_cached(const wchar_t *name) {
 // Автозагрузка (аналог service.rs)
 // ============================================================
 
-static void autostart_path(wchar_t *out, int cap) {
+static void legacy_autostart_path(wchar_t *out, int cap) {
     wchar_t appdata[MAX_PATH];
     out[0] = 0;
     if (!GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) return;
@@ -862,10 +862,61 @@ static void autostart_path(wchar_t *out, int cap) {
          L"\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\PrintNum.cmd");
 }
 
+// Запускает консольную команду без окна и ждёт её завершения.
+// cmdline должен быть изменяемым буфером: CreateProcessW может его править.
+static BOOL run_cmd_wait(wchar_t *cmdline, DWORD *out_code)
+{
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    int i = 0;
+    while (i < (int)sizeof(si)) ((unsigned char *)&si)[i++] = 0;
+    i = 0;
+    while (i < (int)sizeof(pi)) ((unsigned char *)&pi)[i++] = 0;
+    si.cb = sizeof(si);
+
+    BOOL ok = CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
+                             CREATE_NO_WINDOW_FLAG, NULL, NULL, &si, &pi);
+    if (!ok) return FALSE;
+
+    DWORD wait = WaitForSingleObject(pi.hProcess, 15000);
+    DWORD code = 1;
+    if (wait == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (out_code) *out_code = code;
+    return wait == WAIT_OBJECT_0;
+}
+
+// Проверяет наличие задачи PrintNum в планировщике задач Windows.
+static BOOL autostart_task_exists(void)
+{
+    wchar_t cmd[512];
+    scpy(cmd, 512, L"schtasks.exe /Query /TN \"PrintNum\"");
+    DWORD code = 1;
+    if (!run_cmd_wait(cmd, &code)) return FALSE;
+    return code == 0;
+}
+
+static void build_task_create_cmd(wchar_t *cmd, int cap, const wchar_t *exe,
+                                  const wchar_t *trigger)
+{
+    cmd[0] = 0;
+    scat(cmd, cap, L"schtasks.exe /Create /TN \"PrintNum\" /TR \"\\\"");
+    scat(cmd, cap, exe);
+    scat(cmd, cap, L"\\\" --service\" /SC ");
+    scat(cmd, cap, trigger);
+    scat(cmd, cap, L" /F");
+}
+
 static BOOL autostart_installed(void) {
     wchar_t path[MAX_PATH];
-    autostart_path(path, MAX_PATH);
-    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+    legacy_autostart_path(path, MAX_PATH);
+    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) return TRUE;
+    return autostart_task_exists();
 }
 
 static BOOL install_autostart(wchar_t *out_path, int cap) {
@@ -873,34 +924,46 @@ static BOOL install_autostart(wchar_t *out_path, int cap) {
     DWORD exe_len = GetModuleFileNameW(NULL, exe, MAX_PATH);
     if (exe_len == 0 || exe_len >= MAX_PATH) return FALSE;
 
-    wchar_t path[MAX_PATH];
-    autostart_path(path, MAX_PATH);
-    if (out_path) scpy(out_path, cap, path);
+    // Сначала пробуем триггер «при запуске» (ONSTART). На не-админской
+    // учётке Windows может запретить его — тогда ставим ONLOGON (запуск
+    // при входе пользователя в систему), тоже через планировщик задач.
+    wchar_t cmd[2048];
+    DWORD code = 1;
+    build_task_create_cmd(cmd, 2048, exe, L"ONSTART");
+    BOOL created = run_cmd_wait(cmd, &code) && code == 0;
+    const wchar_t *trigger = L"ONSTART";
+    if (!created) {
+        build_task_create_cmd(cmd, 2048, exe, L"ONLOGON");
+        code = 1;
+        created = run_cmd_wait(cmd, &code) && code == 0;
+        trigger = L"ONLOGON";
+    }
+    if (!created) return FALSE;
 
-    static wchar_t cmd[1024];
-    cmd[0] = 0;
-    scat(cmd, 1024, L"@echo off\r\nstart \"\" /min \"");
-    scat(cmd, 1024, exe);
-    scat(cmd, 1024, L"\" --service\r\n");
+    // Убираем старый способ автозагрузки через папку Startup, если был.
+    wchar_t legacy[MAX_PATH];
+    legacy_autostart_path(legacy, MAX_PATH);
+    DeleteFileW(legacy);
 
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
-    static char utf8[2048];
-    if (!wide_to_utf8(cmd, utf8, 2048)) { CloseHandle(h); return FALSE; }
-    DWORD need = 0;
-    while (utf8[need]) need++;
-    DWORD wrote = 0;
-    BOOL ok = WriteFile(h, utf8, need, &wrote, NULL) && wrote == need;
-    CloseHandle(h);
-    return ok;
+    if (out_path) {
+        scpy(out_path, cap, L"Task Scheduler: PrintNum (");
+        scat(out_path, cap, trigger);
+        scat(out_path, cap, L")");
+    }
+    return TRUE;
 }
 
 static BOOL uninstall_autostart(void) {
-    wchar_t path[MAX_PATH];
-    autostart_path(path, MAX_PATH);
-    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return TRUE;
-    return DeleteFileW(path) != 0;
+    if (autostart_task_exists()) {
+        wchar_t cmd[512];
+        scpy(cmd, 512, L"schtasks.exe /Delete /TN \"PrintNum\" /F");
+        DWORD code = 1;
+        if (!run_cmd_wait(cmd, &code) || code != 0) return FALSE;
+    }
+    wchar_t legacy[MAX_PATH];
+    legacy_autostart_path(legacy, MAX_PATH);
+    if (GetFileAttributesW(legacy) != INVALID_FILE_ATTRIBUTES) DeleteFileW(legacy);
+    return !autostart_task_exists();
 }
 
 // Запуск самого себя с --service в отдельном процессе без окна.
@@ -931,6 +994,117 @@ static BOOL spawn_detached_service(void) {
         CloseHandle(pi.hProcess);
     }
     return ok;
+}
+
+// ============================================================
+// Обновление файлов расширения (helper update-extension.ps1)
+// ============================================================
+
+static BOOL update_version_valid(const wchar_t *v)
+{
+    int n = slen(v);
+    if (n < 1 || n > 64) return FALSE;
+    for (int i = 0; i < n; i++) {
+        wchar_t c = v[i];
+        BOOL first_ok = (c >= L'0' && c <= L'9') ||
+                        (c >= L'A' && c <= L'Z') ||
+                        (c >= L'a' && c <= L'z');
+        BOOL rest_ok = first_ok || c == L'.' || c == L'_' || c == L'-';
+        if (i == 0) { if (!first_ok) return FALSE; }
+        else if (!rest_ok) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL update_url_valid(const wchar_t *u)
+{
+    const wchar_t *prefix =
+        L"https://github.com/SergeiKabak/cPrintNum/releases/download/";
+    int plen = slen(prefix);
+    int n = slen(u);
+    if (n <= plen || n > 512) return FALSE;
+    for (int i = 0; i < plen; i++)
+        if (u[i] != prefix[i]) return FALSE;
+    for (int i = plen; i < n; i++) {
+        wchar_t c = u[i];
+        BOOL ok = (c >= L'0' && c <= L'9') ||
+                  (c >= L'A' && c <= L'Z') ||
+                  (c >= L'a' && c <= L'z') ||
+                  c == L'.' || c == L'_' || c == L'-' || c == L'/' ||
+                  c == L'%' || c == L'~' || c == L'?' || c == L'#' ||
+                  c == L'&' || c == L'=' || c == L'+';
+        if (!ok) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL find_update_script(wchar_t *out, int cap)
+{
+    wchar_t exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return FALSE;
+    int slash = -1;
+    for (int i = 0; exe[i]; i++)
+        if (exe[i] == L'\\') slash = i;
+    if (slash < 0) return FALSE;
+    exe[slash + 1] = 0;
+    scpy(out, cap, exe);
+    scat(out, cap, L"update-extension.ps1");
+    return GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Запускает PowerShell-скрипт обновления и ждёт завершения.
+// Возвращает FALSE, если процесс не удалось запустить/дождаться.
+static BOOL run_update_script(const wchar_t *script, const wchar_t *ver,
+                              const wchar_t *url, DWORD *out_code)
+{
+    wchar_t sysroot[MAX_PATH];
+    wchar_t ps[MAX_PATH];
+    ps[0] = 0;
+    if (GetEnvironmentVariableW(L"SystemRoot", sysroot, MAX_PATH)) {
+        scpy(ps, MAX_PATH, sysroot);
+        scat(ps, MAX_PATH, L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    }
+    if (!ps[0] || GetFileAttributesW(ps) == INVALID_FILE_ATTRIBUTES) {
+        scpy(ps, MAX_PATH, L"powershell.exe");
+    }
+
+    static wchar_t cmdline[3072];
+    cmdline[0] = 0;
+    scat(cmdline, 3072, L"\"");
+    scat(cmdline, 3072, ps);
+    scat(cmdline, 3072, L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"");
+    scat(cmdline, 3072, script);
+    scat(cmdline, 3072, L"\" -Version \"");
+    scat(cmdline, 3072, ver);
+    scat(cmdline, 3072, L"\"");
+    if (url && url[0]) {
+        scat(cmdline, 3072, L" -Url \"");
+        scat(cmdline, 3072, url);
+        scat(cmdline, 3072, L"\"");
+    }
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    int i = 0;
+    while (i < (int)sizeof(si)) ((unsigned char *)&si)[i++] = 0;
+    i = 0;
+    while (i < (int)sizeof(pi)) ((unsigned char *)&pi)[i++] = 0;
+    si.cb = sizeof(si);
+
+    BOOL ok = CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
+                             CREATE_NO_WINDOW_FLAG, NULL, NULL, &si, &pi);
+    if (!ok) return FALSE;
+
+    DWORD wait = WaitForSingleObject(pi.hProcess, 90000);
+    BOOL finished = (wait == WAIT_OBJECT_0);
+    DWORD code = 1;
+    if (finished) GetExitCodeProcess(pi.hProcess, &code);
+    else TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (out_code) *out_code = code;
+    return finished;
 }
 
 // ============================================================
@@ -2325,6 +2499,49 @@ static void handle_request(SOCKET s, Request *r) {
 
             if (print_qr_label(text, &g_cfg)) send_text(s, 200, "OK");
             else send_text(s, 500, "print failed");
+            return;
+        }
+        if (sascii(r->path, "/update/extension")) {
+            wchar_t ver[80];
+            wchar_t url[600];
+            ver[0] = 0;
+            url[0] = 0;
+            if (!json_str(r->body, L"version", ver, 80) || !update_version_valid(ver)) {
+                send_json(s, 400, L"{\"error\": \"bad version\"}");
+                return;
+            }
+            if (json_str(r->body, L"url", url, 600) && url[0]) {
+                if (!update_url_valid(url)) {
+                    send_json(s, 400, L"{\"error\": \"bad url\"}");
+                    return;
+                }
+            }
+            wchar_t script[MAX_PATH];
+            if (!find_update_script(script, MAX_PATH)) {
+                send_json(s, 404, L"{\"error\": \"update-extension.ps1 not found\"}");
+                return;
+            }
+            log_line(L"Обновление расширения: запуск update-extension.ps1");
+            DWORD code = 1;
+            if (!run_update_script(script, ver, url, &code)) {
+                send_json(s, 500, L"{\"error\": \"update failed to start\"}");
+                return;
+            }
+            if (code != 0) {
+                wchar_t nbuf[32];
+                itos((long long)code, nbuf, 32);
+                json[0] = 0;
+                scat(json, JSON_MAX, L"{\"error\": \"update failed\", \"code\": ");
+                scat(json, JSON_MAX, nbuf);
+                scat(json, JSON_MAX, L"}");
+                send_json(s, 500, json);
+                return;
+            }
+            json[0] = 0;
+            scat(json, JSON_MAX, L"{\"ok\": true, \"version\": \"");
+            scat(json, JSON_MAX, ver);
+            scat(json, JSON_MAX, L"\"}");
+            send_json(s, 200, json);
             return;
         }
         if (sascii(r->path, "/service/install")) {

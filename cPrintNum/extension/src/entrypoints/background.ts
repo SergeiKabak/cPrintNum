@@ -1,9 +1,11 @@
 declare const chrome: any;
 
+import { API_BASE } from "@/utils/api";
 import { AUTO_PRINT_KEY, DEFAULT_AUTO_PRINT } from "@/utils/autoPrintSettings";
 import { handleAutoPrint } from "@/utils/autoPrint";
 import { refreshRules } from "@/utils/rulesStore";
 import {
+  UPDATE_INFO_KEY,
   applyUpdateBadge,
   checkForUpdate,
   getUpdateInfo,
@@ -12,10 +14,72 @@ import {
 
 export default defineBackground({
   async main() {
-    /** Проверка новой версии расширения + бейдж NEW на иконке. */
-    const runUpdateCheck = async (force: boolean): Promise<UpdateInfo> => {
+    /** Автоустановка обновления через локальную службу PrintNum. */
+    const applyExtensionUpdate = async (
+      info: UpdateInfo,
+    ): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch(`${API_BASE}/update/extension`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            version: info.latest,
+            ...(info.extensionZipUrl ? { url: info.extensionZipUrl } : {}),
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.ok) {
+          return {
+            ok: false,
+            error: (typeof data?.error === "string" ? data.error : `HTTP ${res.status}`).slice(
+              0,
+              200,
+            ),
+          };
+        }
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: String(err).slice(0, 200) };
+      }
+    };
+
+    /**
+     * Проверка новой версии, бейдж NEW и (если есть локальная служба с
+     * update-extension.ps1) автоматическая замена файлов расширения.
+     */
+    const runUpdateCheck = async (
+      force: boolean,
+      autoApply = true,
+    ): Promise<UpdateInfo> => {
       const info = await checkForUpdate(force);
       applyUpdateBadge(info);
+
+      if (autoApply && info.available && !info.applyError) {
+        const result = await applyExtensionUpdate(info);
+        if (result.ok) {
+          // Даём ответу дойти до popup, затем перезагружаем расширение,
+          // чтобы Chrome подхватил новые файлы с диска.
+          setTimeout(() => {
+            try {
+              chrome.runtime.reload();
+            } catch {
+              // ignore
+            }
+          }, 800);
+        } else {
+          const failed: UpdateInfo = {
+            ...info,
+            applyError: result.error || "не удалось обновить расширение",
+          };
+          try {
+            await chrome.storage.local.set({ [UPDATE_INFO_KEY]: failed });
+          } catch {
+            // ignore
+          }
+          return failed;
+        }
+      }
+
       return info;
     };
 
@@ -117,6 +181,46 @@ export default defineBackground({
         runUpdateCheck(message.force === true)
           .then((info) => sendResponse?.({ ok: true, info }))
           .catch((err) => sendResponse?.({ ok: false, error: String(err) }));
+        return true;
+      }
+
+      if (message?.action === "applyUpdate") {
+        (async () => {
+          const info = await getUpdateInfo();
+          if (!info?.available) {
+            sendResponse?.({ ok: false, error: "Обновление не требуется" });
+            return;
+          }
+          const result = await applyExtensionUpdate(info);
+          if (!result.ok) {
+            const failed: UpdateInfo = {
+              ...info,
+              applyError: result.error || "не удалось обновить расширение",
+            };
+            try {
+              await chrome.storage.local.set({ [UPDATE_INFO_KEY]: failed });
+            } catch {
+              // ignore
+            }
+            sendResponse?.({ ok: false, error: failed.applyError });
+            return;
+          }
+          try {
+            const cleared: UpdateInfo = { ...info };
+            delete cleared.applyError;
+            await chrome.storage.local.set({ [UPDATE_INFO_KEY]: cleared });
+          } catch {
+            // ignore
+          }
+          sendResponse?.({ ok: true, version: info.latest });
+          setTimeout(() => {
+            try {
+              chrome.runtime.reload();
+            } catch {
+              // ignore
+            }
+          }, 800);
+        })().catch((err) => sendResponse?.({ ok: false, error: String(err) }));
         return true;
       }
 

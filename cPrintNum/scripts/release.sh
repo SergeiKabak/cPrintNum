@@ -67,9 +67,10 @@ fi
 cp -f "$WINDOWS_ZIP" "$OUT"/
 echo "✅ PrintNum-$VER-windows.zip"
 
-# ---------- 4. установщик ----------
+# ---------- 4. установщик и helper автообновления ----------
 cp -f scripts/install.ps1 "$OUT"/
-echo "✅ install.ps1"
+if [ -f scripts/update-extension.ps1 ]; then cp -f scripts/update-extension.ps1 "$OUT"/; fi
+echo "✅ install.ps1 + update-extension.ps1"
 
 # ---------- 5. контрольные суммы ----------
 SHA="sha256sum"

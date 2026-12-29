@@ -155,6 +155,7 @@ cp -R "$EXT_OUT" "$PKG/extension"
 cp -f *.exe "$PKG"/
 if [ -f config.json ]; then cp -f config.json "$PKG"/; fi
 if [ -f scripts/install.ps1 ]; then cp -f scripts/install.ps1 "$PKG"/; fi
+if [ -f scripts/update-extension.ps1 ]; then cp -f scripts/update-extension.ps1 "$PKG"/; fi
 
 cat > "$PKG/README.txt" <<'TXT'
 PrintNum — печать этикеток ячеек и QR для ПВЗ Ozon
@@ -165,6 +166,7 @@ PrintNum — печать этикеток ячеек и QR для ПВЗ Ozon
   config.json         настройки службы (принтер, режим GDI/ESC-POS)
   extension\          расширение для браузера
   install.ps1         автоустановка (правый клик -> Выполнить с PowerShell)
+  update-extension.ps1  автообновление файлов расширения (вызывается службой)
 
 Быстрый старт
 -------------

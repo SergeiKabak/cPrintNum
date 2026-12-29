@@ -6,13 +6,13 @@
 //   GET  /papers            -> {"papers":[...]}
 //   GET  /listPrinters      -> {"listPrinters":[...]}
 //   GET  /status-printer    -> {"printerOnline": true|false}
-//   GET  /service           -> {"installed": false}
+//   GET  /service           -> {"installed": true|false} (Windows: задача планировщика)
 //   POST /config            -> partial JSON, returns full config + features
 //   POST /print-number      -> text "OK" ({"text":"163-1","qr":"ii..."} )
 //   POST /print             -> alias of /print-number (plan compatibility)
 //   POST /print-barcode     -> text "OK" ({"text":"ii..."} )
-//   POST /service/install   -> {"ok": true}       (stub, no real autostart)
-//   POST /service/uninstall -> {"ok": true}       (stub)
+//   POST /service/install   -> {"ok": true, "path": "Task Scheduler: PrintNum (...)"}
+//   POST /service/uninstall -> {"ok": true}
 //   OPTIONS *               -> 204 + CORS headers
 //
 // CLI:
@@ -77,6 +77,12 @@ typedef int pn_socket_t;
 #define PN_INVALID_SOCKET (-1)
 #define pn_closesocket close
 #define PN_PATH_SEP '/'
+#endif
+
+#ifdef _WIN32
+static BOOL pn_task_exists(void);
+static BOOL pn_task_install(char *out_path, size_t cap);
+static BOOL pn_task_uninstall(void);
 #endif
 
 // ============================================================
@@ -1921,7 +1927,13 @@ static void handle_request(pn_socket_t s, Request *r) {
             return;
         }
         if (strcmp(r->path, "/service") == 0) {
+#ifdef _WIN32
+            send_json(s, 200, pn_task_exists()
+                ? "{\"installed\": true}"
+                : "{\"installed\": false}");
+#else
             send_json(s, 200, "{\"installed\": false}");
+#endif
             return;
         }
         send_json(s, 404, "{\"error\": \"not found\"}");
@@ -2092,10 +2104,32 @@ static void handle_request(pn_socket_t s, Request *r) {
             return;
         }
         if (strcmp(r->path, "/service/install") == 0) {
+#ifdef _WIN32
+            char path[256];
+            path[0] = 0;
+            if (!pn_task_install(path, sizeof(path))) {
+                send_json(s, 500, "{\"error\": \"ошибка установки\"}");
+                return;
+            }
+            {
+                char body[512];
+                str_copy(body, sizeof(body), "{\"ok\": true, \"path\": \"");
+                str_append(body, sizeof(body), path);
+                str_append(body, sizeof(body), "\"}");
+                send_json(s, 200, body);
+            }
+#else
             send_json(s, 200, "{\"ok\": true}");
+#endif
             return;
         }
         if (strcmp(r->path, "/service/uninstall") == 0) {
+#ifdef _WIN32
+            if (!pn_task_uninstall()) {
+                send_json(s, 500, "{\"error\": \"ошибка удаления\"}");
+                return;
+            }
+#endif
             send_json(s, 200, "{\"ok\": true}");
             return;
         }
@@ -2105,6 +2139,82 @@ static void handle_request(pn_socket_t s, Request *r) {
 
     send_json(s, 405, "{\"error\": \"method not allowed\"}");
 }
+
+// ============================================================
+// Автозагрузка через планировщик задач Windows (TSPL-служба)
+// ============================================================
+
+#ifdef _WIN32
+static BOOL pn_run_cmd_wait(char *cmdline, DWORD *out_code) {
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE,
+                             CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    if (!ok) return FALSE;
+    DWORD wait = WaitForSingleObject(pi.hProcess, 15000);
+    DWORD code = 1;
+    if (wait == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (out_code) *out_code = code;
+    return wait == WAIT_OBJECT_0;
+}
+
+static BOOL pn_task_exists(void) {
+    char cmd[512];
+    str_copy(cmd, sizeof(cmd), "schtasks.exe /Query /TN \"PrintNum\"");
+    DWORD code = 1;
+    if (!pn_run_cmd_wait(cmd, &code)) return FALSE;
+    return code == 0;
+}
+
+static BOOL pn_task_create(const char *trigger) {
+    char exe[1024];
+    char cmd[2048];
+    DWORD n = GetModuleFileNameA(NULL, exe, sizeof(exe));
+    if (n == 0 || n >= sizeof(exe)) return FALSE;
+    str_copy(cmd, sizeof(cmd), "schtasks.exe /Create /TN \"PrintNum\" /TR \"\\\"");
+    str_append(cmd, sizeof(cmd), exe);
+    str_append(cmd, sizeof(cmd), "\\\" --service\" /SC ");
+    str_append(cmd, sizeof(cmd), trigger);
+    str_append(cmd, sizeof(cmd), " /F");
+    DWORD code = 1;
+    return pn_run_cmd_wait(cmd, &code) && code == 0;
+}
+
+static BOOL pn_task_install(char *out_path, size_t cap) {
+    const char *trigger = "ONSTART";
+    BOOL ok = pn_task_create(trigger);
+    if (!ok) {
+        trigger = "ONLOGON";
+        ok = pn_task_create(trigger);
+    }
+    if (!ok) return FALSE;
+    if (out_path && cap) {
+        str_copy(out_path, cap, "Task Scheduler: PrintNum (");
+        str_append(out_path, cap, trigger);
+        str_append(out_path, cap, ")");
+    }
+    return TRUE;
+}
+
+static BOOL pn_task_uninstall(void) {
+    if (pn_task_exists()) {
+        char cmd[512];
+        str_copy(cmd, sizeof(cmd), "schtasks.exe /Delete /TN \"PrintNum\" /F");
+        DWORD code = 1;
+        if (!pn_run_cmd_wait(cmd, &code) || code != 0) return FALSE;
+    }
+    return !pn_task_exists();
+}
+#endif
 
 // ============================================================
 // Server
