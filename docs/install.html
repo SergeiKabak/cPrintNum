@@ -58,7 +58,7 @@
   <h2>Что нужно</h2>
   <table>
     <tr><th>Что</th><th>Зачем</th></tr>
-    <tr><td>Windows 7 SP1 x64 и новее</td><td>служба печати — обычный exe, без установки</td></tr>
+    <tr><td>Windows 7 SP1 x64 и новее</td><td>служба печати — обычный exe или служба Windows (`install.ps1 -Service`, нужны права администратора)</td></tr>
     <tr><td>Принтер этикеток в системе</td><td>печать через драйвер Windows (203 dpi, 43×25 мм)</td></tr>
     <tr><td>Chrome 109+ / Edge 109+ / Opera</td><td>расширение (Manifest V3)</td></tr>
     <tr><td>Доступ к turbo-pvz.ozon.ru</td><td>рабочая вкладка ПВЗ</td></tr>
@@ -71,7 +71,7 @@
     <li>Скрипт скачает архив, распакует в <code>%LOCALAPPDATA%\PrintNum</code>, запустит службу, откроет <code>chrome://extensions</code> и скопирует путь к папке расширения в буфер.</li>
     <li>В открывшемся окне: «Режим разработчика» → «Загрузить распакованное» → вставить путь из буфера.</li>
   </ol>
-  <div class="warn">Права администратора не нужны. Скрипт скачивает только с GitHub, ничего не пишет в реестр и не ставит службу Windows.</div>
+  <div class="warn">Для обычного запуска права администратора не нужны. Для установки службы Windows запустите <code>install.ps1 -Service</code> от администратора: служба <code>PrintNum</code> встанет в автозапуск при загрузке компьютера.</div>
 
   <h2>Вручную</h2>
   <ol class="steps">
@@ -101,7 +101,7 @@
     <tr><td>Служба работает, принтера нет</td><td><code>http://127.0.0.1:5000/status-printer</code>; имя принтера в popup; драйвер в Windows</td></tr>
     <tr><td>Этикетка серая / бледная</td><td>203 dpi и минимальный размер контрольной клетки 2 px — не уменьшайте плотность</td></tr>
     <tr><td>Ничего не происходит на скане</td><td>перезагрузить вкладку Ozon после установки/обновления расширения</td></tr>
-    <tr><td>Нужны логи</td><td>файл <code>%APPDATA%\PrintNum\log.txt</code> — служба пишет туда каждый запуск и ошибки печати</td></tr>
+    <tr><td>Нужны логи</td><td><code>%APPDATA%\PrintNum\log.txt</code> при обычном запуске или <code>%ProgramData%\PrintNum\log.txt</code> для службы Windows</td></tr>
   </table>
 
   <p class="muted">Политика конфиденциальности: <a href="privacy.html">privacy.html</a> · Исходный код: <a href="https://github.com/SergeiKabak/cPrintNum">github.com/SergeiKabak/cPrintNum</a></p>

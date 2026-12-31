@@ -3,7 +3,7 @@
 Документ отвечает на три вопроса: **что уже работает**, **что делаем дальше**,
 **что лежит в бэклоге и почему пока не сделано**.
 
-- Текущая версия: **v2.6.0** (тег `v2.6.0`)
+- Текущая версия: **v2.6.1** (тег `v2.6.1`)
 - В работе: следующий цикл (см. §2.12)
 - Репозиторий и CI/CD: <https://github.com/SergeiKabak/cPrintNum>
 - Страницы для операторов: <https://sergeikabak.github.io/cPrintNum/>
@@ -203,6 +203,14 @@ capture-фазе, держит баннер, перепроверяет DOM на
 - [x] нативная macOS-реализация `/service/install|uninstall` и `/update/extension` в `src/main.c`;
 - [x] правки `foreignGuard`: проверка `Entity/Find` и точный `Entity/full-info` с `entitySubType=ArticlePosting&imageSize=800`;
 - [x] версия в `extension/package.json` поднята до 2.6.0.
+
+### 2.12.1. Версия 2.6.1 — выпущено
+
+- [x] Windows: нативная служба SCM `PrintNum` (автозапуск при загрузке компьютера, без входа в систему) вместо задачи Планировщика задач;
+- [x] `printnum-win7.exe --install-service` / `--uninstall-service`, `POST /service/install|uninstall`, `GET /service`, `install.ps1 -Service` (самоповышение прав);
+- [x] конфиг и лог службы в `%ProgramData%\PrintNum`, обычный запуск остался в `%APPDATA%\PrintNum`;
+- [x] чистка старых способов автозагрузки (`Startup\PrintNum.cmd` и задача `PrintNum`);
+- [x] версия в `extension/package.json` поднята до 2.6.1.
 
 ### 2.13. Что дальше (кандидаты)
 
