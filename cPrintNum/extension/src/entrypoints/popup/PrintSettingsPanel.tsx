@@ -389,9 +389,7 @@ export default function PrintSettingsPanel() {
         {/* Панель управления службой */}
         <div className="pt-1 border-t border-border/50">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-medium text-muted-foreground">
-              Служба Windows
-            </span>
+            <span className="text-[11px] font-medium text-muted-foreground">Служба Windows</span>
             <span
               className={`text-[10px] font-bold ${
                 serviceInstalled
@@ -427,8 +425,8 @@ export default function PrintSettingsPanel() {
                 : "Установить службу Windows"}
           </Button>
           <p className="text-[10px] text-muted-foreground mt-1 leading-tight">
-            Служба Windows запускается автоматически при загрузке компьютера и работает в фоне
-            без входа в систему. Для установки нужны права администратора (install.ps1 -Service).
+            Служба Windows запускается автоматически при загрузке компьютера и работает в фоне без
+            входа в систему. Для установки нужны права администратора (install.ps1 -Service).
           </p>
         </div>
       </div>
