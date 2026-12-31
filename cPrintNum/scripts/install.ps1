@@ -13,13 +13,19 @@
 #   5. Запускает службу печати и проверяет http://127.0.0.1:5000;
 #   6. Открывает страницу расширений браузера (Chrome/Edge/Supermium/Opera).
 #
-# Ничего не пишет в реестр, не ставит службу Windows, не требует админа.
+# С ключом -Service:
+#   • устанавливает настоящую службу Windows "PrintNum" (автозагрузка при
+#     загрузке компьютера, работает в фоне без входа в систему);
+#   • конфиг для службы пишется в %ProgramData%\PrintNum\config.json;
+#   • требует прав администратора (скрипт сам перезапустится с повышением).
+# Без -Service: запускает exe обычным фоновым процессом (как раньше, без админа).
 
 param(
     [string]$InstallDir = "",
     [ValidateSet("gdi", "tspl")]
     [string]$Engine = "gdi",
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$Service
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,6 +43,24 @@ $scriptDir = $PSScriptRoot
 
 function Write-Step([string]$text) {
     Write-Host "  $text"
+}
+
+# Если служба Windows уже установлена — обновляем её (нужны права админа).
+if (-not $Service) {
+    $probeSvc = Get-Service -Name "PrintNum" -ErrorAction SilentlyContinue
+    if ($probeSvc) { $Service = $true }
+}
+
+# Для установки службы Windows нужны права администратора — перезапускаемся.
+if ($Service -and -not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host "  Для установки службы Windows нужны права администратора — перезапуск с повышением…" -ForegroundColor Yellow
+    $q = { param($s) '"' + ($s -replace '"', '\"') + '"' }
+    $parts = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (& $q $selfPath), "-Service")
+    if ($InstallDir) { $parts += @("-InstallDir", (& $q $InstallDir)) }
+    if ($Engine)    { $parts += @("-Engine", $Engine) }
+    if ($NoBrowser) { $parts += "-NoBrowser" }
+    Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList ($parts -join " ")
+    exit 0
 }
 
 function Find-InstalledExtensionRoot {
@@ -258,7 +282,12 @@ if (-not (Test-Path $dest)) {
     New-Item -ItemType Directory -Path $dest -Force | Out-Null
 }
 
-# Останавливаем старую службу, чтобы освободить exe и порт.
+# Останавливаем старую службу/процессы, чтобы освободить exe и порт.
+$oldSvc = Get-Service -Name "PrintNum" -ErrorAction SilentlyContinue
+if ($oldSvc -and $oldSvc.Status -ne "Stopped") {
+    try { Stop-Service -Name "PrintNum" -Force -ErrorAction Stop } catch { }
+    Start-Sleep -Milliseconds 800
+}
 foreach ($procName in @("printnum-win7", "printnum-tspl-windows", "printnum-tspl")) {
     try {
         Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
@@ -342,13 +371,41 @@ if (Test-Path $cfgTemplate) {
 }
 Write-Step "Конфиг записан: $cfgPath"
 
+# ---------- конфиг для службы Windows (ProgramData) ----------
+if ($Service) {
+    $svcCfgDir = Join-Path $env:ProgramData "PrintNum"
+    New-Item -ItemType Directory -Path $svcCfgDir -Force | Out-Null
+    $svcCfgPath = Join-Path $svcCfgDir "config.json"
+    [IO.File]::WriteAllText($svcCfgPath, $jsonText, $utf8NoBom)
+    Write-Step "Конфиг службы записан: $svcCfgPath"
+
+    # Убираем старую автозагрузку через Startup\PrintNum.cmd, если была.
+    $legacyStartup = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\PrintNum.cmd"
+    if (Test-Path $legacyStartup) {
+        Remove-Item $legacyStartup -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # ---------- запуск службы ----------
 $extDir = Join-Path $dest "extension"
 $exe = Join-Path $dest "printnum-win7.exe"
 if (Test-Path $exe) {
-    Start-Process -FilePath $exe -WorkingDirectory $dest -WindowStyle Hidden
+    if ($Service) {
+        # Регистрирует службу Windows "PrintNum" (автозапуск) и стартует её.
+        $inst = Start-Process -FilePath $exe -ArgumentList "--install-service" `
+            -WorkingDirectory $dest -Wait -PassThru
+        if ($inst.ExitCode -ne 0) {
+            Write-Host "  Не удалось установить службу Windows (код $($inst.ExitCode))." -ForegroundColor Yellow
+            Write-Host "  Лог: $(Join-Path $env:ProgramData 'PrintNum\log.txt')" -ForegroundColor Yellow
+        } else {
+            Write-Host "  Служба Windows PrintNum установлена (автозапуск при загрузке)." -ForegroundColor Green
+        }
+    } else {
+        Start-Process -FilePath $exe -WorkingDirectory $dest -WindowStyle Hidden
+    }
     $ready = $false
-    for ($i = 0; $i -lt 40; $i++) {
+    $tries = if ($Service) { 80 } else { 40 }
+    for ($i = 0; $i -lt $tries; $i++) {
         try {
             $status = Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:5000/" -TimeoutSec 2
             if ($status -and $status.status) { $ready = $true; break }
@@ -367,7 +424,11 @@ if (Test-Path $exe) {
         } catch { }
     } else {
         Write-Host "  Служба не отвечает на 127.0.0.1:5000." -ForegroundColor Yellow
-        Write-Host "  Лог: $(Join-Path $env:APPDATA 'PrintNum\log.txt')"
+        if ($Service) {
+            Write-Host "  Лог службы: $(Join-Path $env:ProgramData 'PrintNum\log.txt')" -ForegroundColor Yellow
+        } else {
+            Write-Host "  Лог: $(Join-Path $env:APPDATA 'PrintNum\log.txt')" -ForegroundColor Yellow
+        }
     }
 }
 

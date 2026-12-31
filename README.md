@@ -57,7 +57,7 @@ npm run dev                # → output/chrome-mv3
 
 | Файл | Что это |
 |---|---|
-| `install.ps1` | установка одной командой: скачивает, распаковывает в `%LOCALAPPDATA%\PrintNum`, запускает службу, открывает `chrome://extensions` |
+| `install.ps1` | установка одной командой: скачивает, распаковывает в `%LOCALAPPDATA%\PrintNum`, запускает сервер. С ключом `-Service` — ставит службу Windows `PrintNum` (автозапуск при загрузке, работает без входа в систему) |
 | `PrintNum-<ver>-windows.zip` | всё в одной папке: `extension/` + exe + `config.json` + `README.txt` |
 | `printnum-extension-<ver>.zip` | только расширение, `manifest.json` в корне (Chrome / Edge / Opera) |
 | `printnum-win7.exe`, `config.json` | только служба печати |
@@ -68,7 +68,10 @@ npm run dev                # → output/chrome-mv3
 [политика конфиденциальности](https://sergeikabak.github.io/cPrintNum/privacy.html)
 
 Windows 7 SP1 x64 и новее, Chrome/Edge 109+, принтер этикеток в системе.
-Права администратора не нужны, установка службы Windows не выполняется.
+Для обычного запуска права администратора не нужны. Для установки службы
+Windows (`install.ps1 -Service` или `printnum-win7.exe --install-service`)
+нужны права администратора; служба стартует при загрузке компьютера и
+работает в фоне без входа пользователя.
 
 ### Как выпустить релиз
 

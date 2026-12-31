@@ -44,7 +44,7 @@ OBJDUMP="${TARGET}-objdump"
 # -Os: минимальный размер кода. -fdata-sections НЕ используем — множество
 # static-буферов в отдельных секциях раздувает PE из-за выравнивания.
 COMMON_FLAGS="-municode -O2 -s -Wall -static -nostdlib -e wWinMain -ffreestanding -fno-builtin -ffunction-sections -Wl,--gc-sections"
-LIBS="-lgcc -lkernel32 -luser32 -lgdi32 -lwinspool -lws2_32 -lshell32"
+LIBS="-lgcc -lkernel32 -luser32 -lgdi32 -lwinspool -lws2_32 -lshell32 -ladvapi32"
 
 echo "=== Сборка PrintNum (single-file, Win7) + расширение ==="
 echo "Target: ${TARGET}"
@@ -162,34 +162,39 @@ PrintNum — печать этикеток ячеек и QR для ПВЗ Ozon
 ==================================================
 
 В папке:
-  printnum-win7.exe   служба печати (запустить один раз, окна нет)
+  printnum-win7.exe   служба печати (обычный запуск или служба Windows)
   config.json         настройки службы (принтер, режим GDI/ESC-POS)
   extension\          расширение для браузера
-  install.ps1         автоустановка (правый клик -> Выполнить с PowerShell)
+  install.ps1         автоустановка (install.ps1 -Service — служба Windows)
   update-extension.ps1  автообновление файлов расширения (вызывается службой)
 
-Быстрый старт
--------------
-1. Запустить printnum-win7.exe (можно из этой папки).
-   Появится запрос брандмауэра — разрешить для частных сетей.
-   Проверка: откройте http://127.0.0.1:5000/ в браузере.
+Быстрый старт: служба Windows (автозапуск при загрузке, без входа в систему)
+----------------------------------------------------------------------------
+1. PowerShell от имени администратора:
+     powershell -ExecutionPolicy Bypass -File install.ps1 -Service
+   Служба PrintNum встанет в автозапуск; конфиг и лог — в %ProgramData%\PrintNum.
+   Проверка: http://127.0.0.1:5000/
 
 2. Установить расширение:
    • Chrome/Edge/Opera: chrome://extensions (или edge://extensions, opera://extensions)
    • включить «Режим разработчика» / Developer mode
-   • «Загрузить распакованное» / Load unpacked
-   • выбрать папку extension (ту, что рядом с этим файлом)
+   • «Загрузить распакованное» / Load unpacked → выбрать папку extension
 
 3. Открыть https://turbo-pvz.ozon.ru, войти как обычно.
-   В панели браузера появится иконка PrintNum.
-
 4. В popup: выбрать принтер, бумагу (43*25), проверить печать.
+
+Быстрый старт: обычный фоновый процесс (без прав администратора)
+----------------------------------------------------------------
+1. Запустить printnum-win7.exe.
+   Появится запрос брандмауэра — разрешить для частных сетей.
+   Проверка: http://127.0.0.1:5000/ (конфиг: %APPDATA%\PrintNum).
+2. Установить расширение как выше.
 
 Обновление
 ----------
-Скачать новый архив, распаковать поверх этой папки (config.json можно не
-перезаписывать), в chrome://extensions нажать «Обновить» у PrintNum и
-перезагрузить вкладку Ozon (F5).
+Заново запустить install.ps1 (если служба установлена — скрипт сам
+запросит права администратора и обновит её), в chrome://extensions
+нажать «Обновить» у PrintNum и перезагрузить вкладку Ozon (F5).
 
 Если не печатает
 ----------------
@@ -211,7 +216,8 @@ ls -lh "$DIST/$WINDOWS_ZIP" | awk '{print "  " $9 "  (" $5 ")"}'
 echo ""
 echo "Установка:"
 echo "  1) распаковать $WINDOWS_ZIP в папку, например C:\\PrintNum\\"
-echo "  2) запустить printnum-win7.exe (служба на 127.0.0.1:5000)"
+echo "  2) install.ps1 -Service (служба Windows PrintNum, автозапуск) или"
+echo "     запустить printnum-win7.exe (обычный фоновый процесс, 127.0.0.1:5000)"
 echo "  3) chrome://extensions → «Режим разработчика» → «Загрузить распакованное»"
 echo "     → выбрать папку PrintNum\\extension"
 echo ""

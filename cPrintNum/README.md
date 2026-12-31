@@ -372,11 +372,15 @@ PrintNum-<версия>-windows.zip
 
 | Путь | Что |
 |---|---|
-| `%APPDATA%\PrintNum\config.json` | настройки |
-| `%APPDATA%\PrintNum\log.txt` | лог (UTF-8, append): запуск, ошибки печати, bind, конфиг |
-| Планировщик задач Windows: задача `PrintNum` | автозагрузка (создаётся `/service/install`); триггер `ONSTART`, при отказе Windows — `ONLOGON` |
+| `%APPDATA%\PrintNum\config.json` | настройки при обычном запуске |
+| `%APPDATA%\PrintNum\log.txt` | лог обычного запуска (UTF-8, append) |
+| `%ProgramData%\PrintNum\config.json` | настройки службы Windows `PrintNum` |
+| `%ProgramData%\PrintNum\log.txt` | лог службы Windows |
+| Служба Windows `PrintNum` | автозагрузка (SCM, тип запуска «авто»); создаётся `--install-service` / `/service/install` / `install.ps1 -Service` |
+| `%APPDATA%\...\Startup\PrintNum.cmd`, задача `PrintNum` | старые способы автозагрузки: распознаются и удаляются |
 
-Старый `Startup\PrintNum.cmd` больше не создаётся; если он остался от прежней версии, `/service/install` его удаляет.
+Переопределение каталога конфига/лога — переменная `PRINTNUM_CONFIG_DIR`.
+Служба Windows запускается SCM как `"<путь к exe>" --service`.
 
 ### 3.7. API-контракт (полный, проверен на живой службе)
 
@@ -402,8 +406,8 @@ Access-Control-Allow-Headers: Content-Type
 | POST | `/config` | частичный JSON-объект | `200` полный конфиг + `features` | `400` `{"error": "ожидается JSON-объект"}` |
 | POST | `/print-number` | `{"text":"163-1", "qr":"ii19382868529"}` (`qr` необязателен) | `200` `OK` (text/plain) | `400` `no text` / `not a cell number` / `empty` / `cell digits 1..4` / `non-ascii qr`; `503` `stopped` / `no printer` / `printer offline`; `500` `print failed` / `preview failed` |
 | POST | `/print-barcode` | `{"text":"ii19382868529"}` | `200` `OK` | `400` `no text` / `non-ascii`; `503` как выше; `500` `print failed` |
-| POST | `/service/install` | `{}` (тело не читается) | `200` `{"ok": true, "path": "..."}` | `500` `{"error":"ошибка установки"}` |
-| POST | `/service/uninstall` | `{}` | `200` `{"ok": true}` | `500` `{"error":"ошибка удаления"}` |
+| POST | `/service/install` | `{}` (тело не читается) | `200` `{"ok": true}` — регистрирует службу Windows `PrintNum` (автозапуск) | `500` — нет прав администратора/ошибка SCM |
+| POST | `/service/uninstall` | `{}` | `200` `{"ok": true}` — останавливает и удаляет службу `PrintNum` | `500` `{"error":"ошибка удаления службы"}` |
 | POST | `/update/extension` | `{"version":"2.6.0","url":"https://github.com/SergeiKabak/cPrintNum/releases/download/v2.6.0/printnum-extension-2.6.0.zip"}` (`url` необязателен) | `200` `{"ok": true, "version": "2.6.0"}` | `400` `bad version` / `bad url`; `500` `{"error":"..."}` |
 | OPTIONS | любой | — | `204`, пустое тело | — |
 | * | неизвестный путь | — | — | `404` `{"error": "not found"}` |
@@ -667,8 +671,10 @@ ESC J n (×N)                протяжка на зазор (labelGapMm)
 
 | Команда | Поведение |
 |---|---|
-| `printnum-win7.exe` (без аргументов) | служба: HTTP-сервер, без окон — **режим по умолчанию** |
-| `printnum-win7.exe --service` | то же явно (флаг для автозагрузки/`CreateProcess`); в лог пишется `Режим: служба (--service)` |
+| `printnum-win7.exe` (без аргументов) | HTTP-сервер: при запуске SCM работает как служба Windows, при ручном запуске — обычный фоновый процесс |
+| `printnum-win7.exe --service` | то же явно (binPath службы Windows `PrintNum`); при ручном запуске — фоновый процесс |
+| `printnum-win7.exe --install-service` | зарегистрировать/обновить службу Windows `PrintNum` (автозапуск) и запустить её; нужны права администратора |
+| `printnum-win7.exe --uninstall-service` | остановить и удалить службу Windows `PrintNum`; нужны права администратора |
 | `printnum-win7.exe --print "163-1"` | разовая печать; та же валидация; код выхода 0/1 |
 | `set PRINTNUM_DRY_RUN=1` + `--print` | ничего не печатает, сразу `return 0` |
 | `printnum-win7.exe --demo-file "45" label.bmp` | рендер обычной этикетки в BMP (344×200, 43×25 мм @203 dpi), без принтера |
@@ -682,9 +688,10 @@ ESC J n (×N)                протяжка на зазор (labelGapMm)
 `draw_label`, `draw_qr_label_core`), поэтому это честный предпросмотр.
 Формат BMP — 8-bit grayscale, top-down, единственный поддерживаемый.
 
-Служба: `run_server()` блокирующий, `accept` в бесконечном цикле; ошибки
-bind/listen/WSAStartup пишутся в лог и завершают процесс. `SO_REUSEADDR`
-включён, чтобы перезапуск был мгновенным.
+Сервер: `run_server()` с `select`-ожиданием 250 мс на Windows, чтобы
+обрабатывать STOP/SHUTDOWN службы; ошибки bind/listen/WSAStartup пишутся
+в лог и завершают процесс. `SO_REUSEADDR` включён, чтобы перезапуск был
+мгновенным.
 
 ### 3.15. Ограничения сервера (важно для планирования правок)
 
@@ -787,8 +794,8 @@ sh tests/smoke_tspl.sh
 
 **Автозагрузка и обновление:**
 
-- Windows: `POST /service/install` создаёт задачу Планировщика задач `PrintNum` (при запуске, fallback при входе); macOS: LaunchAgent `com.printnum.service` (`RunAtLoad`);
-- `GET /service` проверяет наличие задачи/plist, `POST /service/uninstall` удаляет;
+- Windows: `POST /service/install` регистрирует службу Windows `PrintNum` (SCM, автозапуск при загрузке); macOS: LaunchAgent `com.printnum.service` (`RunAtLoad`);
+- `GET /service` проверяет наличие службы Windows/plist, `POST /service/uninstall` удаляет; старые задача Планировщика и `Startup\PrintNum.cmd` также вычищаются;
 - `POST /update/extension` на macOS скачивает и атомарно заменяет файлы расширения (на Windows TSPL-сборке endpoint пока не реализован — используйте GDI-службу).
 
 **Ограничения:**
@@ -1992,7 +1999,8 @@ QR-этикетка декодируется `zbarimg` в исходное зн�
 - **`PRINTNUM_PORT`, `.env`, `--dry-run`, `--tui`, `--service-status`,
   `--install-autostart`** — возможности Rust-версии. В C-сборке их **нет**:
   порт фиксирован, dry-run только через `PRINTNUM_DRY_RUN` для CLI,
-  автозагрузка ставится через API `POST /service/install`.
+  автозагрузка — служба Windows `PrintNum` (`--install-service` /
+  `POST /service/install` / `install.ps1 -Service`).
 - **Code128 удалён**: `/print-barcode` печатает комбинированную QR-этикетку.
   Поля `moduleMm`/`heightMm` игнорируются.
 - **`docs/*`** (`first-run.md`, `emulation-testing.md`, `native-messaging.md`,

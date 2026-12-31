@@ -12,27 +12,38 @@
 //   GET  /listPrinters      -> {"listPrinters": [...]}
 //   GET  /papers            -> {"papers": [...]}
 //   GET  /config            -> полный конфиг
-//   GET  /service           -> {"installed": bool}
+//   GET  /service           -> {"installed": bool}  (служба Windows / старая автозагрузка)
 //   POST /config            -> частичный JSON, возвращает полный конфиг
 //   POST /print-number      -> "OK"  (тело: {"text": "...", "qr": "ii..."})
 //                                      qr — необязательный штрихкод товара;
 //                                      печатается только при qrWithNumber
 //   POST /print-barcode     -> "OK"  (тело: {"text", "moduleMm", "heightMm"})
-//   POST /service/install   -> {"ok": true, "path": "..."}
+//   POST /service/install   -> {"ok": true}  (регистрирует службу Windows "PrintNum")
 //   POST /service/uninstall -> {"ok": true}
 //   OPTIONS *               -> 204 (CORS preflight)
 //
-// Конфиг: %APPDATA%\PrintNum\config.json (совместим с Rust/Python версиями).
-// Автозагрузка: %APPDATA%\...\Startup\PrintNum.cmd (без прав администратора).
+// Служба Windows (SCM):
+//   "printnum-win7.exe" --install-service   (нужны права администратора)
+//   "printnum-win7.exe" --uninstall-service
+//   SCM запускает: "C:\path\printnum-win7.exe" --service
+//   Ручной запуск без аргументов/с --service — обычный фоновый процесс.
+//
+// Конфиг:
+//   обычный запуск — %APPDATA%\PrintNum\config.json
+//   служба Windows — %ProgramData%\PrintNum\config.json
+//   переопределение — переменная окружения PRINTNUM_CONFIG_DIR.
+// Старые способы автозагрузки (Startup\PrintNum.cmd, задача планировщика
+// PrintNum) распознаются и вычищаются.
 //
 // Сборка (см. build.sh):
 //   x86_64-w64-mingw32-gcc -mwindows -municode -O2 -s printnum-win7.c
 //     -o printnum-win7.exe
-//     -lkernel32 -luser32 -lgdi32 -lwinspool -lws2_32 -lshell32
+//     -lkernel32 -luser32 -lgdi32 -lwinspool -lws2_32 -lshell32 -ladvapi32
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winspool.h>     // PRINTER_INFO_2, PRINTER_STATUS_*
+#include <winsvc.h>       // Windows service (SCM)
 #include <shellapi.h>     // CommandLineToArgvW
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -44,6 +55,16 @@
 
 // CREATE_PROCESS флаг: не показывать окно консоли у службы.
 #define CREATE_NO_WINDOW_FLAG 0x08000000u
+
+// Имя службы Windows (SCM) и флаг остановки, выставляемый обработчиком.
+#define PN_SERVICE_NAME L"PrintNum"
+
+static BOOL  g_is_service = FALSE;   // процесс запущен SCM
+static LONG  g_stop_flag = 0;        // Interlocked: 1 = пора завершать accept
+static SERVICE_STATUS_HANDLE g_svc_handle = NULL;
+static SERVICE_STATUS g_svc_status;
+
+static void run_server(void);
 
 // ============================================================
 // Мини-утилиты wide-строк (CRT запрещён)
@@ -266,11 +287,27 @@ static void cfg_defaults(Config *c) {
 }
 
 static void app_dir(wchar_t *out, int cap) {
-    wchar_t appdata[MAX_PATH];
+    wchar_t base[MAX_PATH];
     out[0] = 0;
-    if (!GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) return;
-    scpy(out, cap, appdata);
-    scat(out, cap, L"\\PrintNum");
+    if (GetEnvironmentVariableW(L"PRINTNUM_CONFIG_DIR", base, MAX_PATH) > 0 &&
+        base[0]) {
+        scpy(out, cap, base);
+        CreateDirectoryW(out, NULL);
+        return;
+    }
+    if (g_is_service) {
+        // Служба Windows обычно работает как LOCAL SYSTEM: %APPDATA% у неё
+        // в systemprofile, поэтому общий конфиг держим в ProgramData.
+        if (!GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH) ||
+            !base[0])
+            scpy(base, MAX_PATH, L"C:\\ProgramData");
+        scpy(out, cap, base);
+        scat(out, cap, L"\\PrintNum");
+    } else {
+        if (!GetEnvironmentVariableW(L"APPDATA", base, MAX_PATH)) return;
+        scpy(out, cap, base);
+        scat(out, cap, L"\\PrintNum");
+    }
     CreateDirectoryW(out, NULL);
 }
 
@@ -850,8 +887,12 @@ static BOOL printer_online_cached(const wchar_t *name) {
 }
 
 // ============================================================
-// Автозагрузка (аналог service.rs)
+// Служба Windows (SCM) + совместимость со старой автозагрузкой
 // ============================================================
+
+static BOOL stop_requested(void) {
+    return InterlockedCompareExchange(&g_stop_flag, 0, 0) != 0;
+}
 
 static void legacy_autostart_path(wchar_t *out, int cap) {
     wchar_t appdata[MAX_PATH];
@@ -863,7 +904,7 @@ static void legacy_autostart_path(wchar_t *out, int cap) {
 }
 
 // Запускает консольную команду без окна и ждёт её завершения.
-// cmdline должен быть изменяемым буфером: CreateProcessW может его править.
+// Используется только для удаления старой задачи Планировщика PrintNum.
 static BOOL run_cmd_wait(wchar_t *cmdline, DWORD *out_code)
 {
     STARTUPINFOW si;
@@ -891,7 +932,7 @@ static BOOL run_cmd_wait(wchar_t *cmdline, DWORD *out_code)
     return wait == WAIT_OBJECT_0;
 }
 
-// Проверяет наличие задачи PrintNum в планировщике задач Windows.
+// Проверяет наличие старой задачи PrintNum в планировщике задач Windows.
 static BOOL autostart_task_exists(void)
 {
     wchar_t cmd[512];
@@ -901,17 +942,7 @@ static BOOL autostart_task_exists(void)
     return code == 0;
 }
 
-static void build_task_create_cmd(wchar_t *cmd, int cap, const wchar_t *exe,
-                                  const wchar_t *trigger)
-{
-    cmd[0] = 0;
-    scat(cmd, cap, L"schtasks.exe /Create /TN \"PrintNum\" /TR \"\\\"");
-    scat(cmd, cap, exe);
-    scat(cmd, cap, L"\\\" --service\" /SC ");
-    scat(cmd, cap, trigger);
-    scat(cmd, cap, L" /F");
-}
-
+// true, если остался старый способ автозагрузки (Startup cmd / задача).
 static BOOL autostart_installed(void) {
     wchar_t path[MAX_PATH];
     legacy_autostart_path(path, MAX_PATH);
@@ -919,40 +950,7 @@ static BOOL autostart_installed(void) {
     return autostart_task_exists();
 }
 
-static BOOL install_autostart(wchar_t *out_path, int cap) {
-    wchar_t exe[MAX_PATH];
-    DWORD exe_len = GetModuleFileNameW(NULL, exe, MAX_PATH);
-    if (exe_len == 0 || exe_len >= MAX_PATH) return FALSE;
-
-    // Сначала пробуем триггер «при запуске» (ONSTART). На не-админской
-    // учётке Windows может запретить его — тогда ставим ONLOGON (запуск
-    // при входе пользователя в систему), тоже через планировщик задач.
-    wchar_t cmd[2048];
-    DWORD code = 1;
-    build_task_create_cmd(cmd, 2048, exe, L"ONSTART");
-    BOOL created = run_cmd_wait(cmd, &code) && code == 0;
-    const wchar_t *trigger = L"ONSTART";
-    if (!created) {
-        build_task_create_cmd(cmd, 2048, exe, L"ONLOGON");
-        code = 1;
-        created = run_cmd_wait(cmd, &code) && code == 0;
-        trigger = L"ONLOGON";
-    }
-    if (!created) return FALSE;
-
-    // Убираем старый способ автозагрузки через папку Startup, если был.
-    wchar_t legacy[MAX_PATH];
-    legacy_autostart_path(legacy, MAX_PATH);
-    DeleteFileW(legacy);
-
-    if (out_path) {
-        scpy(out_path, cap, L"Task Scheduler: PrintNum (");
-        scat(out_path, cap, trigger);
-        scat(out_path, cap, L")");
-    }
-    return TRUE;
-}
-
+// Убирает старые способы автозагрузки (Startup cmd и задачу планировщика).
 static BOOL uninstall_autostart(void) {
     if (autostart_task_exists()) {
         wchar_t cmd[512];
@@ -966,34 +964,175 @@ static BOOL uninstall_autostart(void) {
     return !autostart_task_exists();
 }
 
-// Запуск самого себя с --service в отдельном процессе без окна.
-static BOOL spawn_detached_service(void) {
-    wchar_t exe[MAX_PATH];
-    DWORD exe_len = GetModuleFileNameW(NULL, exe, MAX_PATH);
-    if (exe_len == 0 || exe_len >= MAX_PATH) return FALSE;
-
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    int i = 0;
-    while (i < (int)sizeof(si)) ((unsigned char *)&si)[i++] = 0;
-    i = 0;
-    while (i < (int)sizeof(pi)) ((unsigned char *)&pi)[i++] = 0;
-    si.cb = sizeof(si);
-
-    // Командная строка: "exe" --service
-    static wchar_t cmdline[1100];
-    cmdline[0] = 0;
-    scat(cmdline, 1100, L"\"");
-    scat(cmdline, 1100, exe);
-    scat(cmdline, 1100, L"\" --service");
-
-    BOOL ok = CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
-                             CREATE_NO_WINDOW_FLAG, NULL, NULL, &si, &pi);
-    if (ok) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
+static BOOL service_installed(void) {
+    SC_HANDLE mgr = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!mgr) return FALSE;
+    SC_HANDLE svc = OpenServiceW(mgr, PN_SERVICE_NAME, SERVICE_QUERY_STATUS);
+    BOOL ok = svc != NULL;
+    if (svc) CloseServiceHandle(svc);
+    CloseServiceHandle(mgr);
     return ok;
+}
+
+// Создаёт или обновляет службу "PrintNum" (автозапуск при загрузке Windows).
+// start_now = TRUE — сразу запустить (CLI/установщик); из HTTP-обработчика
+// работающего процесса не запускаем, чтобы не было второго bind на порт 5000.
+static BOOL service_register(BOOL start_now) {
+    wchar_t exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        log_line(L"service_register: GetModuleFileNameW failed");
+        return FALSE;
+    }
+
+    wchar_t bin[MAX_PATH + 64];
+    bin[0] = 0;
+    scat(bin, MAX_PATH + 64, L"\"");
+    scat(bin, MAX_PATH + 64, exe);
+    scat(bin, MAX_PATH + 64, L"\" --service");
+
+    SC_HANDLE mgr = OpenSCManagerW(NULL, NULL,
+                                   SC_MANAGER_CREATE_SERVICE |
+                                   SC_MANAGER_CONNECT);
+    if (!mgr) {
+        log_line(L"service_register: OpenSCManager failed (нужны права администратора)");
+        return FALSE;
+    }
+
+    SC_HANDLE svc = OpenServiceW(mgr, PN_SERVICE_NAME, SERVICE_ALL_ACCESS);
+    BOOL ok = FALSE;
+    if (svc) {
+        ok = ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS,
+                                  SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                                  bin, NULL, NULL, NULL, NULL, NULL,
+                                  L"PrintNum");
+    } else {
+        svc = CreateServiceW(mgr, PN_SERVICE_NAME, L"PrintNum",
+                             SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
+                             SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                             bin, NULL, NULL, NULL, NULL, NULL);
+        ok = (svc != NULL);
+    }
+    if (!ok) {
+        log_line(L"service_register: не удалось создать/обновить службу PrintNum");
+        if (svc) CloseServiceHandle(svc);
+        CloseServiceHandle(mgr);
+        return FALSE;
+    }
+
+    SERVICE_DESCRIPTIONW desc;
+    desc.lpDescription =
+        L"PrintNum — служба печати этикеток ячеек и QR (HTTP 127.0.0.1:5000)";
+    ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
+
+    if (start_now) {
+        if (!StartServiceW(svc, 0, NULL)) {
+            if (GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
+                log_line(L"service_register: служба установлена, но не запущена");
+        }
+    }
+
+    CloseServiceHandle(svc);
+    CloseServiceHandle(mgr);
+    uninstall_autostart();
+    log_line(L"service_register: служба PrintNum установлена (автозапуск)");
+    return TRUE;
+}
+
+// Удаляет службу. stop_first = FALSE используется изнутри самой службы
+// (нельзя ждать StopService, пока обработчик ещё не вернул ответ).
+static BOOL service_unregister(BOOL stop_first) {
+    SC_HANDLE mgr = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!mgr) {
+        log_line(L"service_unregister: OpenSCManager failed (нужны права администратора)");
+        return FALSE;
+    }
+    SC_HANDLE svc = OpenServiceW(mgr, PN_SERVICE_NAME,
+                                 SERVICE_STOP | DELETE | SERVICE_QUERY_STATUS);
+    if (!svc) {
+        DWORD e = GetLastError();
+        CloseServiceHandle(mgr);
+        if (e == ERROR_SERVICE_DOES_NOT_EXIST) return TRUE;
+        log_line(L"service_unregister: не удалось открыть службу PrintNum");
+        return FALSE;
+    }
+
+    if (stop_first) {
+        SERVICE_STATUS st;
+        if (ControlService(svc, SERVICE_CONTROL_STOP, &st)) {
+            for (int i = 0; i < 60; i++) {
+                SERVICE_STATUS cur;
+                if (!QueryServiceStatus(svc, &cur)) break;
+                if (cur.dwCurrentState == SERVICE_STOPPED) break;
+                Sleep(100);
+            }
+        }
+    }
+    BOOL ok = DeleteService(svc) != 0;
+    if (!ok && GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE) ok = TRUE;
+    CloseServiceHandle(svc);
+    CloseServiceHandle(mgr);
+    if (ok) log_line(L"service_unregister: служба PrintNum удалена");
+    return ok;
+}
+
+// ---- SCM callbacks ----
+
+static VOID WINAPI service_ctrl_handler(DWORD ctrl) {
+    switch (ctrl) {
+        case SERVICE_CONTROL_STOP:
+        case SERVICE_CONTROL_SHUTDOWN:
+            if (g_svc_status.dwCurrentState != SERVICE_STOP_PENDING) {
+                g_svc_status.dwCurrentState = SERVICE_STOP_PENDING;
+                g_svc_status.dwControlsAccepted = 0;
+                g_svc_status.dwCheckPoint = 0;
+                g_svc_status.dwWaitHint = 8000;
+                SetServiceStatus(g_svc_handle, &g_svc_status);
+                InterlockedExchange(&g_stop_flag, 1);
+            }
+            break;
+        case SERVICE_CONTROL_INTERROGATE:
+            SetServiceStatus(g_svc_handle, &g_svc_status);
+            break;
+        default:
+            break;
+    }
+}
+
+static VOID WINAPI service_main(DWORD argc, LPWSTR *argv) {
+    (void)argc;
+    (void)argv;
+    g_is_service = TRUE;
+
+    g_svc_handle = RegisterServiceCtrlHandlerW(PN_SERVICE_NAME,
+                                               service_ctrl_handler);
+    if (!g_svc_handle) return;
+
+    int i = 0;
+    while (i < (int)sizeof(g_svc_status))
+        ((unsigned char *)&g_svc_status)[i++] = 0;
+    g_svc_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svc_status.dwCurrentState = SERVICE_START_PENDING;
+    g_svc_status.dwCheckPoint = 1;
+    g_svc_status.dwWaitHint = 3000;
+    SetServiceStatus(g_svc_handle, &g_svc_status);
+
+    log_line(L"===== PrintNum.exe запущен (служба Windows) =====");
+
+    g_svc_status.dwCurrentState = SERVICE_RUNNING;
+    g_svc_status.dwControlsAccepted =
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    g_svc_status.dwCheckPoint = 0;
+    g_svc_status.dwWaitHint = 0;
+    SetServiceStatus(g_svc_handle, &g_svc_status);
+
+    run_server();
+
+    g_svc_status.dwCurrentState = SERVICE_STOPPED;
+    g_svc_status.dwControlsAccepted = 0;
+    g_svc_status.dwCheckPoint = 0;
+    g_svc_status.dwWaitHint = 0;
+    SetServiceStatus(g_svc_handle, &g_svc_status);
 }
 
 // ============================================================
@@ -2324,7 +2463,9 @@ static void handle_request(SOCKET s, Request *r) {
         if (sascii(r->path, "/service")) {
             json[0] = 0;
             scat(json, JSON_MAX, L"{\"installed\": ");
-            scat(json, JSON_MAX, autostart_installed() ? L"true" : L"false");
+            scat(json, JSON_MAX,
+                 (service_installed() || autostart_installed()) ? L"true"
+                                                                 : L"false");
             scat(json, JSON_MAX, L"}");
             send_json(s, 200, json);
             return;
@@ -2545,24 +2686,26 @@ static void handle_request(SOCKET s, Request *r) {
             return;
         }
         if (sascii(r->path, "/service/install")) {
-            if (!install_autostart(tmp, 1024)) {
-                send_json(s, 500, L"{\"error\": \"ошибка установки\"}");
+            // Из работающего процесса только регистрируем автозапуск:
+            // запускать вторую копию сейчас нельзя (порт 5000 занят).
+            if (!service_register(FALSE)) {
+                send_json(s, 500,
+                          L"{\"error\": \"не удалось установить службу (нужны права администратора)\"}");
                 return;
             }
-            spawn_detached_service();  // ошибка не фатальна
-
-            wchar_t esc[2100];
-            jesc(tmp, esc, 2100);
-            json[0] = 0;
-            scat(json, JSON_MAX, L"{\"ok\": true, \"path\": \"");
-            scat(json, JSON_MAX, esc);
-            scat(json, JSON_MAX, L"\"}");
-            send_json(s, 200, json);
+            send_json(s, 200, L"{\"ok\": true}");
             return;
         }
         if (sascii(r->path, "/service/uninstall")) {
-            if (uninstall_autostart()) send_json(s, 200, L"{\"ok\": true}");
-            else send_json(s, 500, L"{\"error\": \"ошибка удаления\"}");
+            BOOL was_service = g_is_service;
+            BOOL ok = service_unregister(!was_service);
+            if (ok) uninstall_autostart();
+            if (!ok) {
+                send_json(s, 500, L"{\"error\": \"ошибка удаления службы\"}");
+                return;
+            }
+            send_json(s, 200, L"{\"ok\": true}");
+            if (was_service) InterlockedExchange(&g_stop_flag, 1);
             return;
         }
         send_json(s, 404, L"{\"error\": \"not found\"}");
@@ -2620,7 +2763,18 @@ static void run_server(void) {
     wsprintfW(m, L"Сервер слушает http://127.0.0.1:%d", DEFAULT_PORT);
     log_line(m);
 
-    for (;;) {
+    // select с таймаутом: даёт штатно завершиться службе по STOP/Shutdown.
+    while (!stop_requested()) {
+        fd_set rfds;
+        struct timeval tv;
+        FD_ZERO(&rfds);
+        FD_SET(listener, &rfds);
+        tv.tv_sec = 0;
+        tv.tv_usec = 250000;
+        int sel = select(0, &rfds, NULL, NULL, &tv);
+        if (sel <= 0) continue;
+        if (!FD_ISSET(listener, &rfds)) continue;
+
         SOCKET client = accept(listener, NULL, NULL);
         if (client == INVALID_SOCKET) continue;
 
@@ -2630,7 +2784,10 @@ static void run_server(void) {
 
         closesocket(client);
     }
-    // Недостижимо: служба работает до выключения машины.
+
+    closesocket(listener);
+    WSACleanup();
+    log_line(L"=== Служба остановлена ===");
 }
 
 // ============================================================
@@ -4939,10 +5096,6 @@ static BOOL is_dry_run(void) {
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdline, int show) {
     (void)hInst; (void)hPrev; (void)show; (void)cmdline;
 
-    // Самая первая строка лога — подтверждение запуска процесса.
-    // Если её нет в %APPDATA%\PrintNum\log.txt — exe даже не стартует.
-    log_line(L"===== PrintNum.exe запущен =====");
-
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
 
@@ -4958,6 +5111,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdline, int show) 
     const wchar_t *dump_text = NULL, *dump_qr = NULL, *dump_path = NULL;
     const wchar_t *dumpb_text = NULL, *dumpb_path = NULL;
     BOOL service_arg = FALSE;
+    BOOL install_service_arg = FALSE;
+    BOOL uninstall_service_arg = FALSE;
 
     if (argv) {
         for (int i = 1; i < argc; i++) {
@@ -4976,6 +5131,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdline, int show) 
                 qr_path = arg_qr_path;
             } else if (seq(argv[i], L"--service")) {
                 service_arg = TRUE;
+            } else if (seq(argv[i], L"--install-service")) {
+                install_service_arg = TRUE;
+            } else if (seq(argv[i], L"--uninstall-service")) {
+                uninstall_service_arg = TRUE;
             } else if (seq(argv[i], L"--raw-dump") && i + 3 < argc) {
                 scpy(arg_dump_text, 256, argv[++i]);   // номер ячейки/полки
                 scpy(arg_dump_qr, 256, argv[++i]);     // ШК товара или "-"
@@ -5000,7 +5159,31 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdline, int show) 
         LocalFree(argv);
     }
 
-    cfg_load();
+    if (install_service_arg) {
+        BOOL ok = service_register(TRUE);
+        log_line(ok ? L"--install-service: OK"
+                    : L"--install-service: ОШИБКА (нужны права администратора?)");
+        return ok ? 0 : 1;
+    }
+    if (uninstall_service_arg) {
+        BOOL ok = service_unregister(TRUE);
+        if (ok) uninstall_autostart();
+        log_line(ok ? L"--uninstall-service: OK"
+                    : L"--uninstall-service: ОШИБКА");
+        return ok ? 0 : 1;
+    }
+
+    // cfg_load/лог нужны только CLI-режимам; для сервера/службы лог-путь
+    // определяется внутри service_main (ProgramData) или после fallback (APPDATA).
+    {
+        BOOL has_cli = (print_arg != NULL) || (demo_text != NULL) ||
+                       (qr_text != NULL) || (cell_text != NULL) ||
+                       (dump_text != NULL) || (dumpb_text != NULL);
+        if (has_cli) {
+            cfg_load();
+            log_line(L"===== PrintNum.exe запущен =====");
+        }
+    }
 
     // Дамп ESC/POS-потока в файл (проверка raw-печати без принтера).
     if ((dump_text && dump_path) || (dumpb_text && dumpb_path)) {
@@ -5090,10 +5273,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdline, int show) 
     }
 
     // Служба — режим по умолчанию (и единственный постоянный): графического
-    // окна нет. Флаг --service поддерживается для автозагрузки/скриптов и
-    // пишется в лог для наглядности. Одноразовая печать — только по флагам.
+    // окна нет. Если процесс запущен SCM — уходим в ServiceMain через
+    // StartServiceCtrlDispatcherW. При ручном запуске (двойной клик или
+    // --service) диспетчер сразу возвращает ошибку 1063 — работаем как
+    // обычный фоновый процесс, как раньше.
     if (!print_arg) {
-        log_line(service_arg ? L"Режим: служба (--service)"
+        SERVICE_TABLE_ENTRYW table[2];
+        table[0].lpServiceName = (LPWSTR)PN_SERVICE_NAME;
+        table[0].lpServiceProc = service_main;
+        table[1].lpServiceName = NULL;
+        table[1].lpServiceProc = NULL;
+        if (StartServiceCtrlDispatcherW(table)) return 0;
+
+        g_is_service = FALSE;
+        log_line(L"===== PrintNum.exe запущен =====");
+        log_line(service_arg ? L"Режим: служба (--service, вручную)"
                              : L"Режим: служба (по умолчанию)");
         run_server();
         return 0;
