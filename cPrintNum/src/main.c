@@ -1378,7 +1378,6 @@ static void prepare_tspl_label_text(const Config *c, const char *text,
         str_copy(out->main_text, sizeof(out->main_text), text);
         out->bold = number_is_bold(c, text);
         out->underline = c->end_line;
-        if (!c->end_line) str_append(out->main_text, sizeof(out->main_text), ".");
         return;
     }
 
@@ -1428,7 +1427,6 @@ static void prepare_tspl_label_text(const Config *c, const char *text,
     }
 
     out->underline = c->end_line;
-    if (!c->end_line) str_append(out->main_text, sizeof(out->main_text), ".");
 }
 
 /* Мелкий колонтитул (idNum/hybrid) в правом верхнем углу области номера. */

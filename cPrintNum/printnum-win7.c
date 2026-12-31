@@ -4552,11 +4552,11 @@ static void draw_number_qr_core(HDC hdc, const wchar_t *text,
         y_start = draw_header(text_dc, d.header_text, &s, d.force_left_header);
 
     TextLayout tl;
-    // Однозначный номер не растягиваем на всю высоту: 63% = 126 px при
-    // этикетке 200 px, визуально как 2–3 цифры.
-    int max_ink = h * 63 / 100;
+    // Без искусственного ограничения высоты: номер занимает всю доступную
+    // высоту этикетки (как в TSPL-сборке), иначе однозначные ячейки
+    // печатались заметно мельче.
     draw_main_text(text_dc, d.main_text, &s, y_start, d.is_underlined, d.is_bold,
-                   max_ink, &tl);
+                   0, &tl);
 
     if (text_dc != hdc) {
         if (tl.w > 0 && tl.h > 0) {
