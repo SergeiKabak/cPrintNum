@@ -25,7 +25,7 @@ rm -f /tmp/pn_usb_probe
 mkdir -p dist
 echo "=== Сборка PrintNum TSPL (Linux, libusb) ==="
 "$CC" -O2 -Wall -Wextra \
-    src/main.c src/qr.c src/canvas.c src/tspl.c src/transport_linux.c \
+    src/main.c src/qr.c src/canvas.c src/tspl.c src/label.c src/transport_linux.c \
     -lusb-1.0 -o dist/printnum-linux
 
 echo "OK: dist/printnum-linux"

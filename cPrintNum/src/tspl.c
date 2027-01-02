@@ -2,7 +2,7 @@
 #include "tspl.h"
 
 #include <limits.h>
-#include <stdio.h>
+#include <stdio.h> /* snprintf (в WASM — wasm/include/stdio.h, без libc) */
 #include <stdlib.h>
 #include <string.h>
 
@@ -275,6 +275,7 @@ int tspl_build(const Canvas *canvas, const TsplOptions *opt,
     return 0;
 }
 
+#ifndef PN_WASM
 int tspl_save_file(const Canvas *canvas, const TsplOptions *opt, const char *path)
 {
     uint8_t *buf = NULL;
@@ -302,3 +303,4 @@ int tspl_save_file(const Canvas *canvas, const TsplOptions *opt, const char *pat
     free(buf);
     return rc;
 }
+#endif /* !PN_WASM */

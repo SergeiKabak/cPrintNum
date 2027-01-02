@@ -11,6 +11,7 @@
 //   POST /print-number      -> text "OK" ({"text":"163-1","qr":"ii..."} )
 //   POST /print             -> alias of /print-number (plan compatibility)
 //   POST /print-barcode     -> text "OK" ({"text":"ii..."} )
+//   POST /print-raw         -> text "OK" (raw printer bytes, up to 262144)
 //   POST /service/install   -> {"ok": true, "path": "Task Scheduler: PrintNum (...)"}
 //   POST /service/uninstall -> {"ok": true}
 //   OPTIONS *               -> 204 + CORS headers
@@ -57,17 +58,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <limits.h>
 #include <time.h>
 
-#include "qr.h"
-#include "canvas.h"
-#include "tspl.h"
+#include "label.h"
 #include "transport.h"
 
 #define DEFAULT_PORT 5000
 #define MAX_PAPERS   16
 #define JSON_CAP     32768
 #define BODY_MAX     8192
+#define PN_RAW_MAX   262144
+#define PN_RAW_DRAIN_MAX (PN_RAW_MAX + 65536)
 #define HEADER_MAX   8192
 #define REQ_MAX      (HEADER_MAX + BODY_MAX + 1)
 #define PATH_CAP     1024
@@ -942,588 +944,34 @@ static int cfg_save(void) {
 }
 
 // ============================================================
-// Paper / label layout
+// Label params (Config -> переносимый движок label.c)
 // ============================================================
 
-typedef struct {
-    int has_qr;
-    int qr_size;       // modules per side (without quiet zone)
-    int qr_module_px;
-    int qr_side_px;    // (qr_size + 8) * qr_module_px
-    int has_native_text;
-    char native_text[256];
-    char native_font[16];
-    int native_x, native_y;
-    int native_xmul, native_ymul;
-} LabelInfo;
-
-static int parse_paper(const char *s, int *w_mm, int *h_mm) {
-    int wv = 0, hv = 0;
-    const char *p = s;
-    if (!s) return 0;
-    if (*p < '0' || *p > '9') return 0;
-    while (*p >= '0' && *p <= '9') {
-        wv = wv * 10 + (int)(*p - '0');
-        if (wv > 500) return 0;
-        p++;
-    }
-    if (*p != '*') return 0;
-    p++;
-    if (*p < '0' || *p > '9') return 0;
-    while (*p >= '0' && *p <= '9') {
-        hv = hv * 10 + (int)(*p - '0');
-        if (hv > 500) return 0;
-        p++;
-    }
-    if (*p != 0) return 0;
-    if (wv < 1 || hv < 1 || wv > 500 || hv > 500) return 0;
-    *w_mm = wv;
-    *h_mm = hv;
-    return 1;
+static void cfg_to_label_params(const Config *c, const char *text,
+                                const char *qr, PnLabelParams *p) {
+    memset(p, 0, sizeof(*p));
+    p->paper = c->paper;
+    p->text = text;
+    p->qr = qr;
+    p->tspl_font = c->tspl_font;
+    p->id_num = c->id_num;
+    p->end_line = c->end_line;
+    p->hybrid = c->hybrid;
+    p->checker = c->checker;
+    p->checker_mm_x10 = c->checker_mm_x10;
+    p->outline = c->outline;
+    p->outline_mm_x100 = c->outline_mm_x100;
+    p->expand = c->expand;
+    p->qr_with_number = c->qr_with_number;
+    p->qr_module_px = c->qr_module_px;
+    p->label_gap_mm_x10 = c->label_gap_mm_x10;
 }
 
-static int paper_to_px(const Config *c, int *w_px, int *h_px,
-                       int *w_mm, int *h_mm) {
-    int wm = 0, hm = 0, wp, hp;
-    if (!parse_paper(c->paper, &wm, &hm)) return -1;
-    wp = (int)((double)wm * 203.0 / 25.4 + 0.5);
-    hp = (int)((double)hm * 203.0 / 25.4 + 0.5);
-    if (wp < 1 || hp < 1 || wp > 4096 || hp > 4096) return -1;
-    if (w_px) *w_px = wp;
-    if (h_px) *h_px = hp;
-    if (w_mm) *w_mm = wm;
-    if (h_mm) *h_mm = hm;
-    return 0;
-}
-
-static int count_digits(const char *s) {
-    int n = 0;
-    for (; *s; s++) {
-        if (*s >= '0' && *s <= '9') n++;
-    }
-    return n;
-}
-
-static int number_is_bold(const Config *c, const char *text) {
-    long long val = 0;
-    int seen = 0;
-    const char *p = text;
-    if (!c->hybrid) return 0;
-    if (*p == '-') p++;
-    while (*p >= '0' && *p <= '9') {
-        if (val < 1000000000LL) val = val * 10 + (long long)(*p - '0');
-        seen = 1;
-        p++;
-    }
-    if (!seen) return 0;
-    return val >= (long long)c->expand;
-}
-
-static int fit_text_size(const char *text, int max_w, int max_h, int bold,
-                         int start) {
-    int sz = start;
-    if (sz > 200) sz = 200;
-    if (sz < 8) sz = 8;
-    while (sz > 8) {
-        int tw = canvas_text_width(text, sz, bold);
-        int th = canvas_text_height(sz);
-        if (tw <= max_w && th <= max_h) break;
-        sz--;
-    }
-    return sz;
-}
-
-/* Checkerboard cell size for text with given digit count (old GDI parity). */
-static int checker_cell_px_cfg(const Config *c, int digits) {
-    double mm;
-    int cell, cfg;
-    if (digits <= 1) mm = 0.5;
-    else if (digits == 2) mm = 0.25;
-    else if (digits == 3) mm = 0.125;
-    else mm = 0.05;
-    cell = (int)(mm / 25.4 * 203.0 + 0.5);
-    if (cell < 2) cell = 2;
-    cfg = (int)(((double)c->checker_mm_x10 / 10.0) / 25.4 * 203.0 + 0.5);
-    if (cfg >= 1 && cell > cfg) cell = cfg;
-    return cell;
-}
-
-/* Contour thickness in pixels (outlineMm stored in 0.01 mm). */
-static int outline_pen_px_cfg(const Config *c) {
-    int pen = (int)(((double)c->outline_mm_x100 / 100.0) / 25.4 * 203.0 + 0.5);
-    if (c->outline_mm_x100 > 0 && pen < 1) pen = 1;
-    if (pen < 0) pen = 0;
-    if (pen > 32) pen = 32;
-    return pen;
-}
-
-static void draw_text_cfg(Canvas *c, const Config *cfg, int x, int y,
-                          const char *text, int size, int bold) {
-    if (!text || !text[0]) return;
-    if (cfg && cfg->checker) {
-        int cell = checker_cell_px_cfg(cfg, count_digits(text));
-        int pen = cfg->outline ? outline_pen_px_cfg(cfg) : 0;
-        canvas_draw_text_checker(c, x, y, text, size, bold, cell, pen);
-    } else {
-        canvas_draw_text(c, x, y, text, size, bold);
-    }
-}
-
-static void draw_centered_text(Canvas *c, const Config *cfg, const char *text,
-                               int x, int y, int w, int h,
-                               int bold, int underline, int start_size) {
-    int sz, tw, th, tx, ty;
-    if (w < 1 || h < 1 || !text[0]) return;
-    sz = fit_text_size(text, w, h, bold, start_size);
-    tw = canvas_text_width(text, sz, bold);
-    th = canvas_text_height(sz);
-    tx = x + (w - tw) / 2;
-    ty = y + (h - th) / 2;
-    if (tx < 0) tx = 0;
-    if (ty < 0) ty = 0;
-    if (tx >= c->width_px) tx = c->width_px - 1;
-    if (ty >= c->height_px) ty = c->height_px - 1;
-    draw_text_cfg(c, cfg, tx, ty, text, sz, bold);
-    if (underline) {
-        int lw = tw;
-        int lh = th / 12;
-        int ly = ty + th + th / 10;
-        int lx = tx;
-        if (lh < 1) lh = 1;
-        if (lw < 1) lw = 1;
-        if (ly + lh > c->height_px) ly = c->height_px - lh;
-        if (ly < 0) ly = 0;
-        if (lx + lw > c->width_px) lw = c->width_px - lx;
-        if (lw > 0) canvas_fill_rect(c, lx, ly, lw, lh, 1);
-    }
-}
-
-typedef struct {
-    char main_text[256];
-    char header_text[256];
-    int show_header;
-    int force_left_header;
-    int underline;
-    int bold;
-} TsplLabelText;
-
-static int all_digits_str(const char *s) {
-    if (!s || !s[0]) return 0;
-    for (; *s; s++) {
-        if (*s < '0' || *s > '9') return 0;
-    }
-    return 1;
-}
-
-/* Повторяет prepare_label_data() из GDI-сборки: idNum/endLine/hybrid. */
-static void prepare_tspl_label_text(const Config *c, const char *text,
-                                    TsplLabelText *out) {
-    const char *dash;
-    char raw_main[256];
-    char raw_header[256];
-    memset(out, 0, sizeof(*out));
-    if (!text) text = "";
-
-    if (text[0] == '-' && all_digits_str(text + 1)) {
-        str_copy(out->main_text, sizeof(out->main_text), text);
-        out->bold = number_is_bold(c, text);
-        out->underline = c->end_line;
-        if (!c->end_line) str_append(out->main_text, sizeof(out->main_text), ".");
-        return;
-    }
-
-    raw_main[0] = 0;
-    raw_header[0] = 0;
-    dash = text;
-    while (*dash && *dash != '-') dash++;
-    if (*dash == '-') {
-        size_t n = (size_t)(dash - text);
-        if (n > 255) n = 255;
-        memcpy(raw_main, text, n);
-        raw_main[n] = 0;
-        str_copy(raw_header, sizeof(raw_header), dash + 1);
-    } else {
-        str_copy(raw_main, sizeof(raw_main), text);
-    }
-
-    {
-        int bold = number_is_bold(c, text);
-        if (bold && raw_header[0]) {
-            /* hybrid: мелкая первая часть с дефисом, крупная — вторая */
-            str_copy(out->header_text, sizeof(out->header_text), raw_main);
-            str_copy(out->main_text, sizeof(out->main_text), raw_header);
-            out->force_left_header = 1;
-            out->show_header = 1;
-        } else {
-            str_copy(out->main_text, sizeof(out->main_text), raw_main);
-            out->show_header = raw_header[0] && c->id_num;
-            if (out->show_header) {
-                str_copy(out->header_text, sizeof(out->header_text), raw_header);
-            }
-        }
-        out->bold = bold;
-    }
-
-    if (out->show_header && out->header_text[0]) {
-        char tmp[260];
-        tmp[0] = 0;
-        if (out->force_left_header) {
-            str_append(tmp, sizeof(tmp), out->header_text);
-            str_append(tmp, sizeof(tmp), "-");
-        } else {
-            str_append(tmp, sizeof(tmp), "-");
-            str_append(tmp, sizeof(tmp), out->header_text);
-        }
-        str_copy(out->header_text, sizeof(out->header_text), tmp);
-    }
-
-    out->underline = c->end_line;
-    if (!c->end_line) str_append(out->main_text, sizeof(out->main_text), ".");
-}
-
-/* Мелкий колонтитул (idNum/hybrid) в правом верхнем углу области номера. */
-static void draw_tspl_header(Canvas *out, const Config *c, const char *header,
-                             int area_x, int area_w, int area_y, int h) {
-    int start, sz, tw, tx, ty;
-    if (!header || !header[0] || area_w < 8) return;
-    start = h * 20 / 100;
-    if (start < 8) start = 8;
-    sz = fit_text_size(header, area_w, h / 3, 0, start);
-    tw = canvas_text_width(header, sz, 0);
-    tx = area_x + area_w - tw;
-    if (tx < area_x) tx = area_x;
-    ty = area_y < 0 ? 0 : area_y;
-    draw_text_cfg(out, c, tx, ty, header, sz, 0);
-}
-
-/* TSPL built-in font cell sizes at multiplier 1 (from TSPL/TSPL2 manual). */
-static int tspl_font_cell(const char *font, int *cw, int *ch) {
-    if (!font || !font[0]) return 0;
-    if (strcmp(font, "1") == 0) { *cw = 8;  *ch = 12; return 1; }
-    if (strcmp(font, "2") == 0) { *cw = 12; *ch = 20; return 1; }
-    if (strcmp(font, "3") == 0) { *cw = 16; *ch = 24; return 1; }
-    if (strcmp(font, "4") == 0) { *cw = 24; *ch = 32; return 1; }
-    if (strcmp(font, "5") == 0) { *cw = 32; *ch = 48; return 1; }
-    if (strcmp(font, "6") == 0) { *cw = 14; *ch = 19; return 1; }
-    if (strcmp(font, "7") == 0) { *cw = 21; *ch = 27; return 1; } /* OCR-B */
-    if (strcmp(font, "8") == 0) { *cw = 21; *ch = 27; return 1; }
-    return 0;
-}
-
-static int tspl_font_is_native(const Config *c) {
-    if (!c || !c->tspl_font[0]) return 0;
-    if (strcmp(c->tspl_font, "raster") == 0) return 0;
-    if (strcmp(c->tspl_font, "0") == 0) return 0;
-    {
-        int cw, ch;
-        return tspl_font_cell(c->tspl_font, &cw, &ch);
-    }
-}
-
-/* Fits native TSPL TEXT into an area with integer multipliers and centers it.
- * Returns 1 if layout stored in info, 0 if it does not fit (raster fallback). */
-static int layout_native_text(LabelInfo *info, const Config *c,
-                              const char *text, int area_x, int area_y,
-                              int area_w, int area_h) {
-    int cw = 0, ch = 0, n, mx, my, m, tw, th, x, y;
-    long long base_w;
-    if (!info || !text || !text[0] || area_w <= 0 || area_h <= 0) return 0;
-    if (!tspl_font_cell(c->tspl_font, &cw, &ch)) return 0;
-    n = (int)strlen(text);
-    if (n <= 0 || n > 200) return 0;
-    base_w = (long long)n * (long long)cw;
-    mx = (int)((long long)area_w / base_w);
-    my = area_h / ch;
-    m = mx < my ? mx : my;
-    if (m < 1) return 0;
-    if (m > 8) m = 8;
-    tw = (int)base_w * m;
-    th = ch * m;
-    x = area_x + (area_w - tw) / 2;
-    y = area_y + (area_h - th) / 2;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    info->has_native_text = 1;
-    str_copy(info->native_text, sizeof(info->native_text), text);
-    str_copy(info->native_font, sizeof(info->native_font), c->tspl_font);
-    info->native_x = x;
-    info->native_y = y;
-    info->native_xmul = m;
-    info->native_ymul = m;
-    return 1;
-}
-
-// Builds the "cell number + optional QR" label.
-static int build_number_label(const Config *c, const char *text,
-                              const char *qr_text, Canvas *out,
-                              LabelInfo *info) {
-    int w = 0, h = 0;
-    const char *use_qr;
-    if (info) memset(info, 0, sizeof(*info));
-    if (paper_to_px(c, &w, &h, NULL, NULL) != 0) return -1;
-    if (canvas_init(out, w, h) != 0) return -1;
-    canvas_clear(out);
-
-    TsplLabelText lt;
-    prepare_tspl_label_text(c, text, &lt);
-
-    use_qr = (c->qr_with_number && qr_text && qr_text[0]) ? qr_text : NULL;
-    if (use_qr) {
-        QrMatrix qr;
-        int modules, margin_x, margin_y, avail_h, gap, digits, module_px;
-        int side, qr_x, qr_y, text_w;
-        if (qr_encode_text(use_qr, &qr) != 0) {
-            canvas_free(out);
-            return -1;
-        }
-        modules = qr.size + 8; // quiet zone 4 modules on every side
-        margin_x = w * 5 / 100;
-        margin_y = h * 5 / 100;
-        if (margin_x < 1) margin_x = 1;
-        if (margin_y < 1) margin_y = 1;
-        avail_h = h - 2 * margin_y;
-        if (avail_h < 1) avail_h = 1;
-        gap = (int)(1.0 / 25.4 * 203.0 + 0.5); // ~1 mm = 8 px
-        if (gap < 4) gap = 4;
-        digits = count_digits(text);
-
-        if (c->qr_module_px > 0) {
-            int avail_w, max_by_h, max_by_w;
-            module_px = (int)c->qr_module_px;
-            if (module_px > 8) module_px = 8;
-            max_by_h = avail_h / modules;
-            avail_w = w - 2 * margin_x - gap - 24; // leave room for text
-            max_by_w = avail_w > 0 ? avail_w / modules : 0;
-            if (module_px > max_by_h) module_px = max_by_h;
-            if (module_px > max_by_w) module_px = max_by_w;
-            if (module_px < 1) module_px = 1;
-        } else {
-            int qr_percent = digits <= 3 ? 40 : 48;
-            int target = (w - 2 * margin_x) * qr_percent / 100;
-            if (target > avail_h) target = avail_h;
-            module_px = target / modules;
-            if (module_px < 1) module_px = 1;
-        }
-        if (module_px < 2) {
-            log_line("WARNING: QR module_px < 2, may be unreadable");
-        }
-
-        side = modules * module_px;
-        qr_x = w - margin_x - side;
-        qr_y = (h - side) / 2;
-        if (qr_x < 0) qr_x = 0;
-        if (qr_y < 0) qr_y = 0;
-
-        canvas_draw_qr(out, &qr,
-                       qr_x + 4 * module_px, qr_y + 4 * module_px, module_px);
-        if (info) {
-            info->has_qr = 1;
-            info->qr_size = qr.size;
-            info->qr_module_px = module_px;
-            info->qr_side_px = side;
-        }
-
-        text_w = qr_x - gap;
-        if (text_w > 8) {
-            int area_x = 4;
-            int area_w = text_w - 8;
-            int area_y = margin_y;
-            int area_h = h - 2 * margin_y;
-            if (area_h < 1) {
-                area_y = 0;
-                area_h = h;
-            }
-            if (area_w < 1) {
-                area_x = 0;
-                area_w = text_w;
-            }
-            if (!(tspl_font_is_native(c) &&
-                  layout_native_text(info, c, lt.main_text, area_x, area_y,
-                                     area_w, area_h))) {
-                draw_centered_text(out, c, lt.main_text, area_x, area_y, area_w, area_h,
-                                   lt.bold, lt.underline, area_h);
-            }
-            if (lt.show_header) {
-                draw_tspl_header(out, c, lt.header_text, area_x, area_w, area_y, h);
-            }
-        }
-    } else {
-        int margin_x = w * 5 / 100;
-        int margin_y = h * 5 / 100;
-        int area_w, area_h;
-        if (margin_x < 4) margin_x = 4;
-        if (margin_y < 4) margin_y = 4;
-        area_w = w - 2 * margin_x;
-        area_h = h - 2 * margin_y;
-        if (area_w < 1) {
-            margin_x = 0;
-            area_w = w;
-        }
-        if (area_h < 1) {
-            margin_y = 0;
-            area_h = h;
-        }
-        if (!(tspl_font_is_native(c) &&
-              layout_native_text(info, c, lt.main_text, margin_x, margin_y,
-                                 area_w, area_h))) {
-            draw_centered_text(out, c, lt.main_text, margin_x, margin_y, area_w, area_h,
-                               lt.bold, lt.underline, area_h);
-        }
-        if (lt.show_header) {
-            draw_tspl_header(out, c, lt.header_text, margin_x, area_w, margin_y, h);
-        }
-    }
-    return 0;
-}
-
-// Builds the combined QR label for /print-barcode, matching the old GDI
-// draw_qr_label_core layout: two QR codes (left and right), text centered
-// between them in two lines — the last 4 chars are bold.
-static int build_barcode_label(const Config *c, const char *text,
-                               Canvas *out, LabelInfo *info) {
-    int w = 0, h = 0;
-    QrMatrix qr;
-    int qr_modules, margin_x, gap_between, prefix_size, suffix_size;
-    int module_px, qr_side, left_x, right_x, qr_y;
-    int n, split, quiet_px, text_gap, center_left, center_right, center_w, cx;
-    char prefix[256], suffix[256];
-    if (info) memset(info, 0, sizeof(*info));
-    if (paper_to_px(c, &w, &h, NULL, NULL) != 0) return -1;
-    if (qr_encode_text(text, &qr) != 0) return -1;
-    if (canvas_init(out, w, h) != 0) return -1;
-    canvas_clear(out);
-
-    qr_modules = qr.size + 8; /* quiet zone 4 modules on each side */
-    margin_x = (int)(0.5 / 25.4 * 203.0 + 0.5);          /* 0.5 mm = 4 px */
-    if (margin_x < 1) margin_x = 1;
-    gap_between = (int)(0.125 / 25.4 * 203.0 + 0.5);     /* 0.125 mm = 1 px */
-    if (gap_between < 0) gap_between = 0;
-    prefix_size = (int)(4.0 / 25.4 * 203.0 + 0.5);       /* 4 mm = 32 px */
-    suffix_size = (int)(6.0 / 25.4 * 203.0 + 0.5);       /* 6 mm = 48 px */
-    if (prefix_size < 8) prefix_size = 8;
-    if (suffix_size < 10) suffix_size = 10;
-
-    /* Module size: configured qrModulePx (clamped to fit), or 0 = auto. */
-    if (c->qr_module_px > 0) {
-        module_px = (int)c->qr_module_px;
-        if (module_px > 8) module_px = 8;
-    } else {
-        const int min_text_w = 88;
-        int avail_w = w - 2 * margin_x - min_text_w;
-        int avail_h = h - 4;
-        int by_w = avail_w > 0 ? avail_w / (2 * qr_modules) : 0;
-        int by_h = avail_h > 0 ? avail_h / qr_modules : 0;
-        module_px = by_w < by_h ? by_w : by_h;
-        if (module_px < 1) module_px = 1;
-    }
-    {
-        const int min_text_w = 88;
-        int avail_w = w - 2 * margin_x - min_text_w;
-        int avail_h = h - 4;
-        int max_w = avail_w > 0 ? avail_w / (2 * qr_modules) : 0;
-        int max_h = avail_h > 0 ? avail_h / qr_modules : 0;
-        if (module_px > max_w) module_px = max_w;
-        if (module_px > max_h) module_px = max_h;
-        if (module_px < 1) module_px = 1;
-    }
-    if (module_px < 2) {
+/* Предупреждение о слишком мелком модуле QR (раньше писалось из раскладки;
+ * теперь label.c не пишет файлы, поэтому пишет вызывающая сторона). */
+static void log_small_qr_warning(const LabelInfo *info) {
+    if (info->has_qr && info->qr_module_px < 2)
         log_line("WARNING: QR module_px < 2, may be unreadable");
-    }
-
-    qr_side = qr_modules * module_px;
-    left_x = margin_x;
-    right_x = w - margin_x - qr_side;
-    qr_y = (h - qr_side) / 2;
-    if (left_x < 0) left_x = 0;
-    if (right_x < left_x) right_x = left_x;
-    if (qr_y < 0) qr_y = 0;
-
-    canvas_draw_qr(out, &qr, left_x + 4 * module_px, qr_y + 4 * module_px,
-                   module_px);
-    canvas_draw_qr(out, &qr, right_x + 4 * module_px, qr_y + 4 * module_px,
-                   module_px);
-    if (info) {
-        info->has_qr = 1;
-        info->qr_size = qr.size;
-        info->qr_module_px = module_px;
-        info->qr_side_px = qr_side;
-    }
-
-    /* Center area between the two QRs: prefix (all but last 4 chars) on the
-     * first line, suffix (last 4 chars) bold on the second line. */
-    quiet_px = 4 * module_px;
-    text_gap = 2 * module_px + gap_between;
-    center_left = left_x + quiet_px + qr.size * module_px + text_gap;
-    center_right = right_x + quiet_px - text_gap;
-    center_w = center_right - center_left;
-    cx = (center_left + center_right) / 2;
-
-    n = (int)strlen(text);
-    split = n > 4 ? n - 4 : 0;
-    if (split > 255) split = 255;
-    memcpy(prefix, text, (size_t)split);
-    prefix[split] = 0;
-    {
-        int slen = n - split;
-        if (slen > 255) slen = 255;
-        memcpy(suffix, text + split, (size_t)slen);
-        suffix[slen] = 0;
-    }
-
-    if (center_w > 0 && (prefix[0] || suffix[0])) {
-        int ph, sh, line_gap, total_h, y0;
-        while (prefix[0] && prefix_size > 8 &&
-               canvas_text_width(prefix, prefix_size, 0) > center_w) {
-            prefix_size--;
-        }
-        while (suffix[0] && suffix_size > 10 &&
-               canvas_text_width(suffix, suffix_size, 1) > center_w) {
-            suffix_size--;
-        }
-        ph = canvas_text_height(prefix_size);
-        sh = canvas_text_height(suffix_size);
-        line_gap = 2;
-        total_h = ph + line_gap + sh;
-        y0 = (h - total_h) / 2;
-        if (prefix[0]) {
-            int tw = canvas_text_width(prefix, prefix_size, 0);
-            int tx = cx - tw / 2;
-            if (tx < 0) tx = 0;
-            canvas_draw_text(out, tx, y0, prefix, prefix_size, 0);
-        }
-        if (suffix[0]) {
-            int tw = canvas_text_width(suffix, suffix_size, 1);
-            int tx = cx - tw / 2;
-            if (tx < 0) tx = 0;
-            canvas_draw_text(out, tx, y0 + ph + line_gap, suffix, suffix_size, 1);
-        }
-    }
-    return 0;
-}
-
-static int make_tspl_options(const Config *c, const LabelInfo *info,
-                             TsplOptions *opt) {
-    int wm = 0, hm = 0;
-    if (!parse_paper(c->paper, &wm, &hm)) return -1;
-    tspl_options_default(opt);
-    opt->width_mm = wm;
-    opt->height_mm = hm;
-    if (c->label_gap_mm_x10 > 0) {
-        opt->gap_mm = (int)((c->label_gap_mm_x10 + 5) / 10);
-    } else {
-        opt->gap_mm = 3;
-    }
-    opt->direction = 1;
-    opt->copies = 1;
-    if (info && info->has_native_text) {
-        opt->text = info->native_text;
-        opt->text_x = info->native_x;
-        opt->text_y = info->native_y;
-        opt->text_x_mul = info->native_xmul;
-        opt->text_y_mul = info->native_ymul;
-        str_copy(opt->font, sizeof(opt->font), info->native_font);
-    }
-    return 0;
 }
 
 // ============================================================
@@ -1553,24 +1001,29 @@ static unsigned long long next_tick(void) {
 
 static int save_preview_label(const Config *c, const char *text,
                               const char *qr, int barcode_mode) {
-    Canvas cv;
+    PnLabelParams lp;
+    PnLabelResult res;
+    LabelInfo info;
     char safe[300];
     char name[512];
     char path[PATH_CAP];
     size_t k = 0;
     int rc;
 
+    cfg_to_label_params(c, text, qr, &lp);
+    memset(&info, 0, sizeof(info));
     if (barcode_mode) {
-        rc = build_barcode_label(c, text, &cv, NULL);
+        rc = pn_barcode_build_info(&lp, 1, &res, &info);
     } else {
-        rc = build_number_label(c, text, qr, &cv, NULL);
+        rc = pn_label_build_info(&lp, 1, &res, &info);
     }
     if (rc != 0) {
         log_line("preview: label render failed");
         return -1;
     }
+    log_small_qr_warning(&info);
     if (mkdir_p(c->preview_dir) != 0) {
-        canvas_free(&cv);
+        pn_label_result_free(&res);
         log_line("preview: failed to create previewDir");
         return -1;
     }
@@ -1592,8 +1045,8 @@ static int save_preview_label(const Config *c, const char *text,
     str_append(name, sizeof(name), ".pbm");
     join_path(path, sizeof(path), c->preview_dir, name);
 
-    rc = canvas_save_pbm(&cv, path);
-    canvas_free(&cv);
+    rc = write_bytes_file(path, res.pbm, res.pbm_len);
+    pn_label_result_free(&res);
     if (rc != 0) {
         char msg[PATH_CAP + 64];
         str_copy(msg, sizeof(msg), "preview: failed to save ");
@@ -1605,19 +1058,8 @@ static int save_preview_label(const Config *c, const char *text,
     return 0;
 }
 
-static int print_label_canvas(const Config *c, Canvas *cv, const LabelInfo *info) {
-    TsplOptions opt;
-    uint8_t *buf = NULL;
-    size_t len = 0;
-    int trc;
-
-    if (make_tspl_options(c, info, &opt) != 0) return -1;
-    if (tspl_build(cv, &opt, &buf, &len) != 0) {
-        log_line("print: tspl_build failed");
-        return -1;
-    }
-    trc = transport_send_raw(c->printer, buf, len);
-    free(buf);
+static int print_label_bytes(const Config *c, const uint8_t *buf, size_t len) {
+    int trc = transport_send_raw(c->printer, buf, len);
     if (trc != 0) {
         char msg[512];
         str_copy(msg, sizeof(msg), "print: transport failed: ");
@@ -1625,6 +1067,29 @@ static int print_label_canvas(const Config *c, Canvas *cv, const LabelInfo *info
         log_line(msg);
         return -1;
     }
+    return 0;
+}
+
+static int save_raw_preview(const Config *c, const uint8_t *buf, size_t len) {
+    char name[64];
+    char path[PATH_CAP];
+    if (mkdir_p(c->preview_dir) != 0) {
+        log_line("raw preview: failed to create previewDir");
+        return -1;
+    }
+    name[0] = 0;
+    str_append(name, sizeof(name), "label_");
+    append_uint(name, sizeof(name), next_tick());
+    str_append(name, sizeof(name), ".bin");
+    join_path(path, sizeof(path), c->preview_dir, name);
+    if (write_bytes_file(path, buf, len) != 0) {
+        char msg[PATH_CAP + 64];
+        str_copy(msg, sizeof(msg), "raw preview: failed to save ");
+        str_append(msg, sizeof(msg), path);
+        log_line(msg);
+        return -1;
+    }
+    log_line("raw preview saved");
     return 0;
 }
 
@@ -1692,11 +1157,17 @@ enum {
     M_OTHER = 3
 };
 
+static uint8_t g_raw_buf[PN_RAW_MAX];
+
 typedef struct {
     int method;
     char path[256];
     char body[BODY_MAX + 1];
     int body_len;
+    const uint8_t *raw;    /* тело /print-raw (g_raw_buf) */
+    size_t raw_len;
+    int raw_too_large;     /* Content-Length > PN_RAW_MAX */
+    int raw_no_length;     /* /print-raw без Content-Length → 411 */
 } Request;
 
 static const char *status_text(int status) {
@@ -1706,6 +1177,7 @@ static const char *status_text(int status) {
         case 400: return "Bad Request";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 411: return "Length Required";
         case 503: return "Service Unavailable";
         default:  return "Internal Server Error";
     }
@@ -1751,7 +1223,7 @@ static int find_header_end(const char *buf, int total) {
 }
 
 static int parse_content_length(const char *buf, int hdr_len,
-                                int *out_len, int *have) {
+                                long long *out_len, int *have) {
     static const char name[] = "Content-Length";
     const int nlen = 14;
     int i = 0;
@@ -1767,21 +1239,69 @@ static int parse_content_length(const char *buf, int hdr_len,
             buf[line_start + nlen] == ':' &&
             ascii_ieq_n(buf + line_start, name, nlen)) {
             int p = line_start + nlen + 1;
-            long v = 0;
+            long long v = 0;
             int digits = 0;
             while (p < line_end && (buf[p] == ' ' || buf[p] == '\t')) p++;
             while (p < line_end && buf[p] >= '0' && buf[p] <= '9') {
                 int d = (int)(buf[p] - '0');
-                if (v > (BODY_MAX - d) / 10) return -1;
-                v = v * 10 + d;
+                if (v <= (LLONG_MAX - d) / 10) v = v * 10 + d;
+                else v = LLONG_MAX;
                 digits = 1;
                 p++;
             }
             *have = 1;
-            *out_len = digits ? (int)v : 0;
+            *out_len = digits ? v : 0;
         }
     }
     return 0;
+}
+
+static int parse_request_line(const char *buf, int total, Request *r) {
+    int line_end = 0, sp1 = -1, p, start, plen;
+    while (line_end < total && buf[line_end] != '\r' &&
+           buf[line_end] != '\n') line_end++;
+    for (int i = 0; i < line_end; i++) {
+        if (buf[i] == ' ') {
+            sp1 = i;
+            break;
+        }
+    }
+    if (sp1 <= 0) return -1;
+
+    r->method = M_OTHER;
+    if (sp1 == 3 && memcmp(buf, "GET", 3) == 0) r->method = M_GET;
+    else if (sp1 == 4 && memcmp(buf, "POST", 4) == 0) r->method = M_POST;
+    else if (sp1 == 7 && memcmp(buf, "OPTIONS", 7) == 0) r->method = M_OPTIONS;
+
+    p = sp1 + 1;
+    while (p < line_end && buf[p] == ' ') p++;
+    start = p;
+    while (p < line_end && buf[p] != ' ' && buf[p] != '?') p++;
+    plen = p - start;
+    if (plen <= 0 || plen >= (int)sizeof(r->path)) return -1;
+    memcpy(r->path, buf + start, (size_t)plen);
+    r->path[plen] = 0;
+    return 0;
+}
+
+/* Дочитывает и отбрасывает тело запроса, чтобы клиент получил ответ 400
+ * (ограничено PN_RAW_DRAIN_MAX на случай заведомо огромного Content-Length). */
+static void drain_body(pn_socket_t s, long long bytes) {
+    char tmp[4096];
+    if (bytes > PN_RAW_DRAIN_MAX) bytes = PN_RAW_DRAIN_MAX;
+    while (bytes > 0) {
+        int want = bytes > (long long)sizeof(tmp) ? (int)sizeof(tmp)
+                                                   : (int)bytes;
+        int n = (int)recv(s, tmp, (size_t)want, 0);
+        if (n < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            break;
+        }
+        if (n == 0) break;
+        bytes -= n;
+    }
 }
 
 static int read_request(pn_socket_t s, Request *r) {
@@ -1789,8 +1309,18 @@ static int read_request(pn_socket_t s, Request *r) {
     int total = 0;
     int hdr_len = -1;
     int have_len = 0;
-    int content_len = 0;
-    int line_end, sp1, p, start, plen, body_bytes;
+    long long content_len = 0;
+    int is_raw = 0;
+    int body_bytes;
+
+    r->method = M_OTHER;
+    r->path[0] = 0;
+    r->body[0] = 0;
+    r->body_len = 0;
+    r->raw = g_raw_buf;
+    r->raw_len = 0;
+    r->raw_too_large = 0;
+    r->raw_no_length = 0;
 
     set_recv_timeout(s, 5000);
 
@@ -1814,43 +1344,59 @@ static int read_request(pn_socket_t s, Request *r) {
                 if (parse_content_length(buf, hdr_len,
                                          &content_len, &have_len) != 0)
                     return -1;
+                if (parse_request_line(buf, total, r) != 0) return -1;
+                is_raw = (strcmp(r->path, "/print-raw") == 0);
+                if (!is_raw && have_len && content_len > BODY_MAX) return -1;
             }
         }
         if (hdr_len >= 0) {
+            if (is_raw) break;
             int avail = total - hdr_len;
-            if (!have_len || avail >= content_len) break;
+            if (!have_len || (long long)avail >= content_len) break;
         }
     }
     if (total <= 0 || hdr_len < 0) return -1;
-    if (have_len && total - hdr_len < content_len) return -1;
 
-    line_end = 0;
-    while (line_end < total && buf[line_end] != '\r' &&
-           buf[line_end] != '\n') line_end++;
-    sp1 = -1;
-    for (int i = 0; i < line_end; i++) {
-        if (buf[i] == ' ') {
-            sp1 = i;
-            break;
+    if (is_raw) {
+        int avail = total - hdr_len;
+        if (avail < 0) avail = 0;
+        if (have_len && content_len > PN_RAW_MAX) {
+            long long rem = content_len - (long long)avail;
+            if (rem > 0) drain_body(s, rem);
+            r->raw_too_large = 1;
+            return 0;
+        }
+        if (!have_len) {
+            /* Без Content-Length длину тела не узнать: молча усекать нельзя
+             * (в принтер ушли бы обрезанные байты) → 411 Length Required. */
+            r->raw_no_length = 1;
+            r->raw_len = 0;
+            return 0;
+        }
+        {
+            size_t want = (size_t)content_len;
+            size_t got = (size_t)avail;
+            if (got > want) got = want;
+            if (got > 0) memcpy(g_raw_buf, buf + hdr_len, got);
+            while (got < want) {
+                int n = (int)recv(s, g_raw_buf + got, (int)(want - got), 0);
+                if (n < 0) {
+#ifndef _WIN32
+                    if (errno == EINTR) continue;
+#endif
+                    return -1;
+                }
+                if (n == 0) return -1;
+                got += (size_t)n;
+            }
+            r->raw_len = got;
+            return 0;
         }
     }
-    if (sp1 <= 0) return -1;
 
-    r->method = M_OTHER;
-    if (sp1 == 3 && memcmp(buf, "GET", 3) == 0) r->method = M_GET;
-    else if (sp1 == 4 && memcmp(buf, "POST", 4) == 0) r->method = M_POST;
-    else if (sp1 == 7 && memcmp(buf, "OPTIONS", 7) == 0) r->method = M_OPTIONS;
+    if (have_len && (long long)(total - hdr_len) < content_len) return -1;
 
-    p = sp1 + 1;
-    while (p < line_end && buf[p] == ' ') p++;
-    start = p;
-    while (p < line_end && buf[p] != ' ' && buf[p] != '?') p++;
-    plen = p - start;
-    if (plen <= 0 || plen >= (int)sizeof(r->path)) return -1;
-    memcpy(r->path, buf + start, (size_t)plen);
-    r->path[plen] = 0;
-
-    body_bytes = have_len ? content_len : (total - hdr_len);
+    body_bytes = have_len ? (int)content_len : (total - hdr_len);
     if (body_bytes > BODY_MAX) return -1;
     if (body_bytes < 0) body_bytes = 0;
     if (hdr_len + body_bytes > total) body_bytes = total - hdr_len;
@@ -2452,6 +1998,36 @@ static void handle_request(pn_socket_t s, Request *r) {
             send_config_api(s, 200);
             return;
         }
+        if (strcmp(r->path, "/print-raw") == 0) {
+            if (r->raw_no_length) {
+                send_text(s, 411, "length required");
+                return;
+            }
+            if (!g_cfg.running) {
+                send_text(s, 503, "stopped");
+                return;
+            }
+            if (r->raw_too_large || r->raw_len > PN_RAW_MAX) {
+                send_text(s, 400, "too large");
+                return;
+            }
+            if (r->raw_len == 0) {
+                send_text(s, 400, "empty");
+                return;
+            }
+            if (g_cfg.preview_dir[0]) {
+                if (save_raw_preview(&g_cfg, r->raw, r->raw_len) == 0)
+                    send_text(s, 200, "OK");
+                else
+                    send_text(s, 500, "preview failed");
+                return;
+            }
+            if (print_label_bytes(&g_cfg, r->raw, r->raw_len) == 0)
+                send_text(s, 200, "OK");
+            else
+                send_text(s, 500, "print failed");
+            return;
+        }
         if (strcmp(r->path, "/print-number") == 0 || strcmp(r->path, "/print") == 0) {
             char text[256];
             char clean[256];
@@ -2538,17 +2114,21 @@ static void handle_request(pn_socket_t s, Request *r) {
             }
 
             {
-                Canvas cv;
+                PnLabelParams lp;
+                PnLabelResult res;
                 LabelInfo info;
-                if (build_number_label(&g_cfg, clean, qr_text, &cv, &info) != 0) {
+                cfg_to_label_params(&g_cfg, clean, qr_text, &lp);
+                if (pn_label_build_info(&lp, 0, &res, &info) != 0) {
+                    log_line("print: label build failed");
                     send_text(s, 500, "print failed");
                     return;
                 }
-                if (print_label_canvas(&g_cfg, &cv, &info) == 0)
+                log_small_qr_warning(&info);
+                if (print_label_bytes(&g_cfg, res.tspl, res.tspl_len) == 0)
                     send_text(s, 200, "OK");
                 else
                     send_text(s, 500, "print failed");
-                canvas_free(&cv);
+                pn_label_result_free(&res);
             }
             return;
         }
@@ -2584,17 +2164,21 @@ static void handle_request(pn_socket_t s, Request *r) {
                 return;
             }
             {
-                Canvas cv;
+                PnLabelParams lp;
+                PnLabelResult res;
                 LabelInfo info;
-                if (build_barcode_label(&g_cfg, text, &cv, &info) != 0) {
+                cfg_to_label_params(&g_cfg, text, NULL, &lp);
+                if (pn_barcode_build_info(&lp, 0, &res, &info) != 0) {
+                    log_line("print: label build failed");
                     send_text(s, 500, "print failed");
                     return;
                 }
-                if (print_label_canvas(&g_cfg, &cv, &info) == 0)
+                log_small_qr_warning(&info);
+                if (print_label_bytes(&g_cfg, res.tspl, res.tspl_len) == 0)
                     send_text(s, 200, "OK");
                 else
                     send_text(s, 500, "print failed");
-                canvas_free(&cv);
+                pn_label_result_free(&res);
             }
             return;
         }
@@ -2870,31 +2454,21 @@ static void print_usage(void) {
 static int cli_tspl_dump(const char *text, const char *qr_arg,
                          const char *out_path) {
     const char *qr = (strcmp(qr_arg, "-") == 0) ? NULL : qr_arg;
-    Canvas cv;
+    PnLabelParams lp;
+    PnLabelResult res;
     LabelInfo info;
-    TsplOptions opt;
-    uint8_t *buf = NULL;
-    size_t len = 0;
     int ok;
 
     cfg_load();
     if (qr && qr[0]) g_cfg.qr_with_number = 1;
-    if (build_number_label(&g_cfg, text, qr, &cv, &info) != 0) {
+    cfg_to_label_params(&g_cfg, text, qr, &lp);
+    if (pn_label_build_info(&lp, 0, &res, &info) != 0) {
         fprintf(stderr, "layout failed\n");
         return 1;
     }
-    if (make_tspl_options(&g_cfg, &info, &opt) != 0) {
-        canvas_free(&cv);
-        fprintf(stderr, "invalid paper\n");
-        return 1;
-    }
-    if (tspl_build(&cv, &opt, &buf, &len) != 0) {
-        canvas_free(&cv);
-        fprintf(stderr, "tspl_build failed\n");
-        return 1;
-    }
-    ok = (write_bytes_file(out_path, buf, len) == 0);
-    printf("canvas: %dx%d px\n", cv.width_px, cv.height_px);
+    log_small_qr_warning(&info);
+    ok = (write_bytes_file(out_path, res.tspl, res.tspl_len) == 0);
+    printf("canvas: %dx%d px\n", res.width_px, res.height_px);
     if (info.has_qr) {
         printf("qr: %dx%d modules, module_px=%d, side=%d px\n",
                info.qr_size, info.qr_size, info.qr_module_px,
@@ -2902,25 +2476,27 @@ static int cli_tspl_dump(const char *text, const char *qr_arg,
     } else {
         printf("qr: none\n");
     }
-    printf("tspl: %lu bytes -> %s\n", (unsigned long)len, out_path);
-    free(buf);
-    canvas_free(&cv);
+    printf("tspl: %lu bytes -> %s\n", (unsigned long)res.tspl_len, out_path);
+    pn_label_result_free(&res);
     return ok ? 0 : 1;
 }
 
 static int cli_pbm(const char *text, const char *qr_arg, const char *out_path) {
     const char *qr = (strcmp(qr_arg, "-") == 0) ? NULL : qr_arg;
-    Canvas cv;
+    PnLabelParams lp;
+    PnLabelResult res;
     LabelInfo info;
     int rc;
 
     cfg_load();
     if (qr && qr[0]) g_cfg.qr_with_number = 1;
-    if (build_number_label(&g_cfg, text, qr, &cv, &info) != 0) {
+    cfg_to_label_params(&g_cfg, text, qr, &lp);
+    if (pn_label_build_info(&lp, 1, &res, &info) != 0) {
         fprintf(stderr, "layout failed\n");
         return 1;
     }
-    printf("canvas: %dx%d px\n", cv.width_px, cv.height_px);
+    log_small_qr_warning(&info);
+    printf("canvas: %dx%d px\n", res.width_px, res.height_px);
     if (info.has_qr) {
         printf("qr: %dx%d modules, module_px=%d, side=%d px\n",
                info.qr_size, info.qr_size, info.qr_module_px,
@@ -2928,8 +2504,8 @@ static int cli_pbm(const char *text, const char *qr_arg, const char *out_path) {
     } else {
         printf("qr: none\n");
     }
-    rc = canvas_save_pbm(&cv, out_path);
-    canvas_free(&cv);
+    rc = write_bytes_file(out_path, res.pbm, res.pbm_len);
+    pn_label_result_free(&res);
     if (rc != 0) {
         fprintf(stderr, "failed to save %s\n", out_path);
         return 1;

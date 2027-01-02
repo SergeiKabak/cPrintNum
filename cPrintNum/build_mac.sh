@@ -18,7 +18,7 @@ mkdir -p dist
 
 echo "=== Сборка PrintNum TSPL (macOS) ==="
 "$CC" -O2 -Wall -Wextra \
-    src/main.c src/qr.c src/canvas.c src/tspl.c src/transport_mac.c \
+    src/main.c src/qr.c src/canvas.c src/tspl.c src/label.c src/transport_mac.c \
     -framework IOKit -framework CoreFoundation -lcups \
     -o dist/printnum-mac
 

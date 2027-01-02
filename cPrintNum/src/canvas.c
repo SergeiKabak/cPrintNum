@@ -5,7 +5,9 @@
  */
 #include "canvas.h"
 
-#include <stdio.h>
+#ifndef PN_WASM
+#include <stdio.h> /* canvas_save_pbm (file I/O) не входит в WASM-сборку */
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -487,6 +489,7 @@ int canvas_text_height(int pixel_size) {
     return CANVAS_FONT_H * clamp_scale(pixel_size);
 }
 
+#ifndef PN_WASM
 int canvas_save_pbm(const Canvas *c, const char *path) {
     if (!c || !c->pixels || !path || c->width_px <= 0 || c->height_px <= 0 ||
         c->stride <= 0)
@@ -513,3 +516,4 @@ int canvas_save_pbm(const Canvas *c, const char *path) {
         failed = 1;
     return failed ? -1 : 0;
 }
+#endif /* !PN_WASM */

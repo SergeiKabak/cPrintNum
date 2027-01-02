@@ -40,7 +40,8 @@ fail() {
 
 echo "== 1. Сборка с транспортной заглушкой =="
 "$CC" -O2 -Wall -Wextra -Werror -Isrc \
-    src/main.c src/qr.c src/canvas.c src/tspl.c tests/test_transport_stub.c \
+    src/main.c src/qr.c src/canvas.c src/tspl.c src/label.c \
+    tests/test_transport_stub.c \
     -o "$BIN"
 
 # CLI не должен читать/писать конфиг в домашний каталог.
@@ -72,7 +73,8 @@ fi
 
 echo "== 5. Сервер и HTTP API =="
 LOG="$WORK_DIR/server.log"
-PRINTNUM_CONFIG_DIR="$CFG_DIR" "$BIN" --service > "$LOG" 2>&1 &
+PRINTNUM_CONFIG_DIR="$CFG_DIR" PRINTNUM_STUB_SENT="$WORK_DIR/sent.bin" \
+    "$BIN" --service > "$LOG" 2>&1 &
 SERVER_PID=$!
 
 BASE="http://127.0.0.1:5000"
@@ -140,6 +142,66 @@ CODE=$(curl -s --max-time 5 -o "$WORK_DIR/bad.txt" -w '%{http_code}' \
     -X POST -H 'Content-Type: application/json' \
     --data '{"text":"12345"}' "$BASE/print-number")
 [ "$CODE" = "400" ] || fail "POST /print-number 12345: ожидался 400, получен $CODE"
+
+# POST /print-raw: тело = out.tspl -> 200 OK + label_*.bin в previewDir
+CODE=$(curl -s --max-time 10 -o "$WORK_DIR/print-raw.txt" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/octet-stream' \
+    --data-binary @"$TSPL_OUT" "$BASE/print-raw")
+[ "$CODE" = "200" ] || fail "POST /print-raw: HTTP $CODE"
+[ "$(tr -d '\r\n' < "$WORK_DIR/print-raw.txt")" = "OK" ] || fail "POST /print-raw: тело не OK"
+
+BIN_COUNT=0
+BIN_PATH=""
+for f in "$PREVIEW_DIR"/*.bin; do
+    [ -f "$f" ] || continue
+    BIN_COUNT=$((BIN_COUNT + 1))
+    BIN_PATH="$f"
+done
+[ "$BIN_COUNT" -eq 1 ] || fail "в previewDir ожидался 1 .bin после /print-raw, найдено $BIN_COUNT"
+cmp -s "$TSPL_OUT" "$BIN_PATH" || fail "label_*.bin не совпадает с телом /print-raw"
+
+# POST /print-raw с пустым телом -> 400 empty
+CODE=$(curl -s --max-time 5 -o "$WORK_DIR/print-raw-empty.txt" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/octet-stream' \
+    --data-binary '' "$BASE/print-raw")
+[ "$CODE" = "400" ] || fail "POST /print-raw пустое тело: ожидался 400, получен $CODE"
+[ "$(tr -d '\r\n' < "$WORK_DIR/print-raw-empty.txt")" = "empty" ] || fail "POST /print-raw пустое тело: ответ не empty"
+
+# POST /print-raw с телом > 262144 -> 400 too large
+head -c 262145 /dev/zero > "$WORK_DIR/too_big.bin"
+CODE=$(curl -s --max-time 15 -o "$WORK_DIR/print-raw-big.txt" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/octet-stream' -H 'Expect:' \
+    --data-binary @"$WORK_DIR/too_big.bin" "$BASE/print-raw")
+[ "$CODE" = "400" ] || fail "POST /print-raw > лимита: ожидался 400, получен $CODE"
+[ "$(tr -d '\r\n' < "$WORK_DIR/print-raw-big.txt")" = "too large" ] || fail "POST /print-raw > лимита: ответ не too large"
+
+# POST /print-raw при running=false -> 503 stopped, затем вернуть running=true
+CODE=$(curl -s --max-time 5 -o "$WORK_DIR/stopped-cfg.json" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/json' \
+    --data '{"running":false}' "$BASE/config")
+[ "$CODE" = "200" ] || fail "POST /config running=false: HTTP $CODE"
+CODE=$(curl -s --max-time 10 -o "$WORK_DIR/print-raw-stopped.txt" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/octet-stream' \
+    --data-binary @"$TSPL_OUT" "$BASE/print-raw")
+[ "$CODE" = "503" ] || fail "POST /print-raw при running=false: ожидался 503, получен $CODE"
+[ "$(tr -d '\r\n' < "$WORK_DIR/print-raw-stopped.txt")" = "stopped" ] || fail "POST /print-raw при running=false: ответ не stopped"
+CODE=$(curl -s --max-time 5 -o "$WORK_DIR/resumed-cfg.json" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/json' \
+    --data '{"running":true}' "$BASE/config")
+[ "$CODE" = "200" ] || fail "POST /config running=true: HTTP $CODE"
+
+# POST /print-raw без previewDir -> байты уходят в transport_send_raw (stub)
+CODE=$(curl -s --max-time 5 -o "$WORK_DIR/raw-cfg.json" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/json' \
+    --data '{"previewDir":""}' "$BASE/config")
+[ "$CODE" = "200" ] || fail "POST /config previewDir="": HTTP $CODE"
+rm -f "$WORK_DIR/sent.bin"
+CODE=$(curl -s --max-time 10 -o "$WORK_DIR/print-raw-sent.txt" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/octet-stream' \
+    --data-binary @"$TSPL_OUT" "$BASE/print-raw")
+[ "$CODE" = "200" ] || fail "POST /print-raw через transport: HTTP $CODE"
+[ "$(tr -d '\r\n' < "$WORK_DIR/print-raw-sent.txt")" = "OK" ] || fail "POST /print-raw через transport: тело не OK"
+cmp -s "$TSPL_OUT" "$WORK_DIR/sent.bin" || fail "transport_send_raw получил не те байты"
 
 # OPTIONS: 204
 CODE=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X OPTIONS "$BASE/print-number")

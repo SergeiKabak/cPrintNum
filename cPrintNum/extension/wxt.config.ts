@@ -35,6 +35,11 @@ export default defineConfig({
       // обновляются без пересборки расширения.
       "https://sergeikabak.github.io/*",
     ],
+    // WASM-движок (public/printnum_engine.wasm) требует 'wasm-unsafe-eval'
+    // в CSP extension_pages (Chromium 102+; минимум расширения — 109).
+    content_security_policy: {
+      extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+    },
   },
 
   srcDir: "src",
