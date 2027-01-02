@@ -30,6 +30,8 @@ jobs:
   build:
     name: Сборка (Windows/Linux + расширение)
     runs-on: ubuntu-latest
+    outputs:
+      ver: ${{ steps.ver.outputs.ver }}
     steps:
       - uses: actions/checkout@v7
 
@@ -60,6 +62,7 @@ jobs:
           ./scripts/release.sh
 
       - name: TSPL-сборки (Linux + Windows) и раскладка в dist/release
+        id: ver
         working-directory: cPrintNum
         run: |
           set -e
@@ -73,6 +76,7 @@ jobs:
           cp -f dist/printnum-linux "dist/release/printnum-tspl-${VER}-linux"
           cp -f dist/printnum-win7.exe "dist/release/printnum-tspl-${VER}-windows.exe"
           chmod +x "dist/release/printnum-tspl-${VER}-linux"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
           echo "TSPL-бинарники разложены для версии $VER"
 
       - name: Проверка архивов и бинарников
@@ -97,6 +101,7 @@ jobs:
   macos:
     name: Сборка macOS (TSPL)
     runs-on: macos-latest
+    timeout-minutes: 15
     # macOS-раннеры иногда долго стоят в очереди и отменяются — релиз
     # Windows/Linux/расширения не должен из-за этого блокироваться.
     continue-on-error: true
@@ -121,7 +126,9 @@ jobs:
 
   publish:
     name: Публикация релиза
-    needs: [build]
+    # Ждём и macOS (continue-on-error + timeout-minutes: 15): иначе publish
+    # успевает выйти раньше, и macOS-бинарник не попадает в релиз (гонка v2.6.0).
+    needs: [build, macos]
     runs-on: ubuntu-latest
     # dry_run (ручной прогон) только собирает файлы, релиз не публикует.
     if: ${{ github.event_name == 'push' || inputs.dry_run != true }}
@@ -142,7 +149,7 @@ jobs:
       - name: Добавить macOS-бинарник и пересчитать SHA256SUMS
         run: |
           set -e
-          VER="${GITHUB_REF_NAME#v}"
+          VER="${{ needs.build.outputs.ver }}"
           if [ -f incoming/mac/printnum-mac ]; then
             cp -f incoming/mac/printnum-mac "incoming/build/printnum-tspl-${VER}-macos"
             chmod +x "incoming/build/printnum-tspl-${VER}-macos"
@@ -159,6 +166,8 @@ jobs:
         with:
           name: PrintNum ${{ github.ref_name }}
           generate_release_notes: true
+          # Тестовые теги вида v2.6.3-wasm-exp.1 публикуются как pre-release.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
             ## Установка (Windows)
 
@@ -166,14 +175,14 @@ jobs:
             (скачает, распакует в `%LOCALAPPDATA%\PrintNum`, запустит службу, откроет `chrome://extensions`).
 
             **Вручную**
-            1. Скачать `PrintNum-${{ github.ref_name }}-windows.zip`, распаковать.
+            1. Скачать `PrintNum-${{ needs.build.outputs.ver }}-windows.zip`, распаковать.
             2. Запустить `printnum-win7.exe` — это служба печати (окна нет). Проверка:
                <http://127.0.0.1:5000/>
             3. `chrome://extensions` → «Режим разработчика» → «Загрузить распакованное» → папка `extension`.
             4. Открыть `https://turbo-pvz.ozon.ru` и обновить вкладку (F5).
 
             Нужна только служба без расширения? Берите `printnum-win7.exe` + `config.json`.
-            Расширение отдельно: `printnum-extension-${{ github.ref_name }}.zip`
+            Расширение отдельно: `printnum-extension-${{ needs.build.outputs.ver }}.zip`
             (`manifest.json` в корне — подходит для Chrome, Edge, Opera).
 
             ## TSPL (Windows / macOS / Linux)
