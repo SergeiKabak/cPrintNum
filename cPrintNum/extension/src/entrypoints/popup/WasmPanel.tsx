@@ -11,7 +11,7 @@
  */
 
 import { useEffect, useRef, useState } from "preact/hooks";
-import { Cpu, Download, Send } from "lucide-preact";
+import { Bluetooth, Cpu, Download, Send } from "lucide-preact";
 import { Button } from "@/components/preact/button";
 import {
   downloadPbmFile,
@@ -22,6 +22,7 @@ import {
   validateQrText,
   type PbmImage,
 } from "@/utils/printTransport";
+import { isSerialSupported, printOverSerial } from "@/utils/serialTransport";
 
 /** Размеры бумаги, доступные в исследовательской панели. */
 const PAPERS = ["43*25", "30*20", "58*40", "100*150"];
@@ -44,7 +45,7 @@ const SELECT_STYLE = {
 
 type Status = { kind: "idle" } | { kind: "ok"; msg: string } | { kind: "err"; msg: string };
 
-type Phase = "idle" | "engine" | "build" | "send";
+type Phase = "idle" | "engine" | "build" | "send" | "serial";
 
 type Generated = {
   tspl: Uint8Array;
@@ -100,6 +101,7 @@ export default function WasmPanel() {
   const [phase, setPhase] = useState<Phase>("idle");
   const [result, setResult] = useState<Generated | null>(null);
   const [status, setStatus] = useState<Status>({ kind: "idle" });
+  const [serialOk] = useState(() => isSerialSupported());
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const busy = phase !== "idle";
@@ -213,6 +215,31 @@ export default function WasmPanel() {
           ? { kind: "ok", msg: "Отправлено в службу (/print-raw)" }
           : { kind: "err", msg: res.error || "Служба отклонила запрос" },
       );
+    } finally {
+      setPhase("idle");
+    }
+  };
+
+  /** Печать по BT SPP / COM-порту через Web Serial (виртуальный COM-порт ОС). */
+  const printSerial = async () => {
+    if (!result) return;
+    setPhase("serial");
+    setStatus({ kind: "ok", msg: "Выберите COM-порт принтера в диалоге…" });
+    try {
+      const res = await printOverSerial(result.tspl, {
+        onProgress: ({ sent, total }) =>
+          setStatus({
+            kind: "ok",
+            msg: `COM/BT: отправлено ${sent}/${total} Б (${Math.round((sent / total) * 100)}%)`,
+          }),
+      });
+      setStatus(
+        res.ok
+          ? { kind: "ok", msg: `Отправлено по COM/BT (${result.tspl.length} Б)` }
+          : { kind: "err", msg: res.error || "Ошибка Web Serial" },
+      );
+    } catch (e) {
+      setStatus({ kind: "err", msg: e instanceof Error ? e.message : String(e) });
     } finally {
       setPhase("idle");
     }
@@ -389,7 +416,31 @@ export default function WasmPanel() {
             <Send class="h-4 w-4 shrink-0" />
             <span>{phase === "send" ? "Отправка…" : "Отправить в службу (/print-raw)"}</span>
           </Button>
+
+          <Button
+            variant="outline"
+            size="sm"
+            className="w-full"
+            disabled={busy || !result || !serialOk}
+            onClick={printSerial}
+            title={
+              serialOk
+                ? "Bluetooth SPP (виртуальный COM-порт ОС) или USB-COM через Web Serial. Выбор порта — в системном диалоге"
+                : "Web Serial недоступен: нужен Chrome/Edge/Opera 89+ и попап расширения (secure context)"
+            }
+          >
+            <Bluetooth class="h-4 w-4 shrink-0" />
+            <span>{phase === "serial" ? "Отправка по COM…" : "Печать по BT/COM (Web Serial)"}</span>
+          </Button>
         </div>
+
+        {serialOk && (
+          <span className="text-[10px] text-muted-foreground leading-tight">
+            BT SPP / COM через Web Serial: принтер должен быть спарен в системе и виден как COM-порт
+            (Windows: «Standard Serial over Bluetooth link (COMx)»). Не закрывайте popup до конца
+            отправки (~1–3 с на этикетку 43×25).
+          </span>
+        )}
 
         {/* Статус */}
         {status.kind !== "idle" && (

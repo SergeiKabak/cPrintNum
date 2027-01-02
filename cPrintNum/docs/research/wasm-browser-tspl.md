@@ -138,6 +138,14 @@ void pn_label_result_free(PnLabelResult *r);
   таймаутом), `downloadTsplFile(bytes, name)`, `parsePbm`, а также
   `validateCellText`/`validateQrText` — те же правила, что у `POST /print-number`
   (сам движок `pn_label_build` формат не валидирует).
+- `src/utils/serialTransport.ts` — **печать по BT SPP / COM через Web Serial**:
+  принтер паруется в ОС и виден как виртуальный COM-порт (Windows:
+  «Standard Serial over Bluetooth link (COMx)», macOS: `/dev/cu.BT-…`, Linux:
+  rfcomm), в панели кнопка «Печать по BT/COM (Web Serial)» → `requestPort()` →
+  запись TSPL-байтов чанками (1024 Б, таймаут 60 с, прогресс) → закрытие порта.
+  Работает только в Chromium 89+ и secure context (попап расширения подходит);
+  Web Bluetooth (BLE GATT) **не реализован** — принтер IP-802BT поддерживает
+  SPP (он быстрее и не требует UUID-профилей).
 - Ничего не меняем в существующем автопечати/настройках — только добавление.
 
 ## 4. Что НЕ входит в эксперимент
