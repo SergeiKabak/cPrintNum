@@ -1,5 +1,5 @@
 /**
- * Тонкий транспорт исследовательской панели WASM-движка.
+ * Тонкий транспорт WASM-движка (QR-этикетка → `POST /print-raw`).
  *
  * Задача транспорта — донести уже готовые байты, не зная про раскладку
  * этикетки:
@@ -7,7 +7,8 @@
  *   отдаёт его принтеру или пишет в `previewDir`;
  * - `downloadTsplFile` / `downloadPbmFile` сохраняют файлы силами браузера —
  *   это работает и при выключенной службе;
- * - `parsePbm` разбирает PBM (P4) для превью на canvas.
+ * - `parsePbm` разбирает PBM (P4) для превью на canvas;
+ * - `validateCellText`/`validateQrText` — те же правила ввода, что у службы.
  */
 
 import { API_BASE } from "@/utils/api";
@@ -15,7 +16,7 @@ import { API_BASE } from "@/utils/api";
 /** Таймаут запроса к `/print-raw`: служба локальная и отвечает быстро. */
 const RAW_TIMEOUT_MS = 5000;
 
-export type RawSendResult = { ok: boolean; error?: string };
+export type RawSendResult = { ok: boolean; error?: string; status?: number };
 
 /**
  * Отправляет готовые TSPL-байты в службу (`POST /print-raw`).
@@ -40,7 +41,11 @@ export async function sendRawTspl(bytes: Uint8Array): Promise<RawSendResult> {
 
     // Служба отвечает коротким текстом (`stopped`, `too large`, …).
     const detail = await res.text().catch(() => "");
-    return { ok: false, error: detail.trim() || `Ошибка ${res.status}` };
+    return {
+      ok: false,
+      status: res.status,
+      error: detail.trim() || `Ошибка ${res.status}`,
+    };
   } catch (e) {
     if (e instanceof Error && e.name === "AbortError") {
       return { ok: false, error: `Служба не ответила за ${RAW_TIMEOUT_MS / 1000} с` };

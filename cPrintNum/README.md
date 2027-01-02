@@ -227,7 +227,8 @@ extension/
 │   │   ├── debtors.ts           # локальная база должников (chrome.storage)
 │   │   ├── toast.ts             # плашка в правом верхнем углу
 │   │   ├── constants.ts         # SELECTORS (3 шт.), regex ячейки/ШК, путь приёмки
-│   │   ├── qrLabel.ts           # SVG-превью QR-этикетки (геометрия как в C)
+│   │   ├── printTransport.ts    # WASM→служба: POST /print-raw, PBM-парсер, валидация
+│   │   ├── engine/engine.ts     # загрузка printnum_engine.wasm + buildLabel/buildBarcode
 │   │   ├── observer.ts          # подписка на смену URL + observe(document.body)
 │   │   ├── giveoutGuard.ts      # блокировка кнопок выдачи должнику (disabled + перехват клика)
 │   │   ├── updateCheck.ts       # проверка latest.json, версии, баннер обновления
@@ -1377,20 +1378,23 @@ Ozon сначала находит `entityId` запросом `POST /p-api/arti
 Это важно: WXT ищет `publicDir` в **корне проекта**, поэтому прежняя
 папка `src/public/` в сборку не попадала совсем (иконок в manifest не было).
 
-### 4.12. `qrLabel.ts` — превью, совпадающее с C
+### 4.12. QR-этикетка ii — генерация в браузере (WASM, ветка research)
 
-`buildQrLabelSvg(text, {widthMm, heightMm, dpi, measureText})`:
+Панель «QR-этикетка ii» (`BarcodeGenerator.tsx`) строит этикетку
+`[QR] ii… [QR]` **в браузере** WASM-движком (`engine.buildBarcode()` —
+тот же C-код `src/label.c + qr.c + canvas.c + tspl.c`, собранный в wasm32):
 
-- размеры из `paper` (`43*25` → 43×25 мм), DPI 203;
-- `qrcode(0, "M")`, `addData(text, "Byte")` — как `PNQR_DEMO_ECC`;
-- константы как в C: поля 0.5 мм, зазор 0.125 мм, префикс 4 мм,
-  суффикс 6 мм, отношение min-текста `88/344`, тихая зона 4 модуля,
-  сжатие текста до 8/10 px;
-- отклоняет пустую строку и не-ASCII (32..126) — те же ошибки, что сервер;
-- `createCanvasTextMeasurer()` — точное измерение, как GDI;
-- `parsePaperSize("43*25")` → `{widthMm:43, heightMm:25}`.
+- превью — точный PBM-растр из движка на canvas (никакого SVG-дубликата;
+  бывший `qrLabel.ts` удалён);
+- «Печать через PrintNum» → готовые TSPL-байты уходят в службу
+  `POST /print-raw` (служба — только транспорт); GDI-служба без `/print-raw`
+  отвечает 404 — панель подсказывает взять TSPL-сборку;
+- «Печать из браузера» → `window.print()` с PNG из того же PBM;
+- валидация текста: только ASCII 32–126 (`validateQrText`).
 
-Это **только превью**: реальную печать всегда делает C-служба.
+В `main` (2.6.2) панель пока печатает через `POST /print-barcode` (рендер в
+C-службе) и использует SVG-превью `qrLabel.ts`; переход на WASM — в ветке
+`research/wasm-browser-tspl` (см. `docs/research/wasm-browser-tspl.md`).
 
 ### 4.13. Native Messaging — удалён (только HTTP)
 
@@ -1867,7 +1871,7 @@ python3 -c "import json;m=json.load(open('output/chrome-mv3/manifest.json'));pri
 | Новый DOM-селектор | `utils/constants.ts` (`SELECTORS`) | проверить на `example.html` (дамп Ozon) |
 | Новая панель popup | `entrypoints/popup/*` + импорт в `App.tsx` | стили Tailwind, тёмная тема |
 | Включить QR/автоскрипты/скрытие | `wxt.config.ts` `INCLUDED_ENTRYPOINTS` (+ панель в `App.tsx`) | перезагрузить вкладки Ozon |
-| Поменять геометрию QR-этикетки | `draw_qr_label_core` (C) **и** `qrLabel.ts` (preview) | держать константы синхронными (0.5/0.125/4/6 мм, 88 px) |
+| Поменять геометрию QR-этикетки | `draw_qr_label_core` / `label.c` (C; в research-ветке он же в WASM — превью не дублируется) | в `main` — синхронно с `qrLabel.ts` (0.5/0.125/4/6 мм, 88 px) |
 | Поменять формат номера ячейки | `is_printable`-блок в `handle_request` (там же лимит 4 цифры) + `prepare_label_data` | клиент: `CELL_CODE_RE`, `normalizePlacement` |
 | Вернуть native messaging | `wWinMain` (`--native-host`) + клиентский модуль + `permissions` (см. §4.13) | host-манифест, реестр/каталог хостов |
 

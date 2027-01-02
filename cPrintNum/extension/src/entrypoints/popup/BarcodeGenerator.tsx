@@ -1,54 +1,98 @@
 /**
  * Превью и печать комбинированной QR-этикетки PrintNum.
  *
- * C-служба (`POST /print-barcode`) печатает:
+ * Этикетка строится прямо в браузере WASM-движком PrintNum (тот же C-код
+ * `src/qr.c + canvas.c + tspl.c + label.c`, собранный в wasm32, без импортов):
  *   [QR]  ii1938286  [QR]
  *           8529
- *
- * Здесь тот же макет строится в SVG: QR слева/справа, значение по центру,
- * последние 4 символа — жирным на новой строке. Превью обновляется по мере
- * ввода и учитывает размер этикетки из `GET /config` (`paper`).
+ * Превью — точный PBM-растр из движка (как напечатает принтер).
  *
  * Печать:
- * - «Печать через PrintNum» — HTTP POST /print-barcode (C-служба);
- * - «Печать из браузера» — печатает тот же SVG через `window.print()`.
+ * - «Печать через PrintNum» — готовые TSPL-байты уходят в службу
+ *   (`POST /print-raw`); служба — только транспорт (USB/спулер/CUPS);
+ * - «Печать из браузера» — тот же растр через `window.print()`.
  */
 
 declare const chrome: any;
 
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { Barcode, MonitorUp, Printer } from "lucide-preact";
 import { Button } from "@/components/preact/button";
-import { getSettings, sendServer } from "@/utils/api";
+import { getSettings } from "@/utils/api";
 import { LAST_LABEL_KEY } from "@/entrypoints/labelCopy.content";
-import { buildQrLabelSvg, createCanvasTextMeasurer, parsePaperSize } from "@/utils/qrLabel";
+import { parsePbm, sendRawTspl, validateQrText, type PbmImage } from "@/utils/printTransport";
 
 /** Пример, который показываем, пока поле пустое. */
 const SAMPLE_TEXT = "ii19382868529";
+const DEFAULT_PAPER = "43*25";
 
 type Status = { kind: "idle" } | { kind: "ok"; msg: string } | { kind: "err"; msg: string };
+
+type Generated = {
+  tspl: Uint8Array;
+  pbm: Uint8Array;
+  width: number;
+  height: number;
+  image: PbmImage;
+};
+
+/** Размеры этикетки в мм из строки `paper` («43*25»): для шапки панели. */
+function paperMm(paper: string): { widthMm: number; heightMm: number } {
+  const m = /^(\d+)\s*[*xх×]\s*(\d+)$/i.exec(paper.trim());
+  if (!m) return { widthMm: 43, heightMm: 25 };
+  return { widthMm: Number(m[1]), heightMm: Number(m[2]) };
+}
+
+/** Рисует PBM-растр на canvas: бит 1 — чёрный пиксель, 0 — белый. */
+function drawPbm(canvas: HTMLCanvasElement, image: PbmImage): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const { width, height, data } = image;
+  const stride = (width + 7) >> 3;
+  canvas.width = width;
+  canvas.height = height;
+  const pixels = ctx.createImageData(width, height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const byte = data[y * stride + (x >> 3)] ?? 0;
+      const bit = (byte >> (7 - (x & 7))) & 1;
+      const v = bit ? 0 : 255;
+      const o = (y * width + x) * 4;
+      pixels.data[o] = v;
+      pixels.data[o + 1] = v;
+      pixels.data[o + 2] = v;
+      pixels.data[o + 3] = 255;
+    }
+  }
+  ctx.putImageData(pixels, 0, 0);
+}
+
+/** PBM → PNG data URL (для окна печати браузера). */
+function pbmToDataUrl(image: PbmImage): string {
+  const canvas = document.createElement("canvas");
+  drawPbm(canvas, image);
+  return canvas.toDataURL("image/png");
+}
 
 export default function BarcodeGenerator() {
   const [text, setText] = useState("");
   const [status, setStatus] = useState<Status>({ kind: "idle" });
+  const [paper, setPaper] = useState(DEFAULT_PAPER);
+  const [result, setResult] = useState<Generated | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Размер этикетки берём из C-службы; без неё — 43×25 мм.
-  const [paper, setPaper] = useState(() => parsePaperSize(undefined));
-
+  // Размер этикетки берём из настроек службы; без неё — 43×25 мм.
   useEffect(() => {
     let alive = true;
-
     getSettings().then((settings) => {
-      if (alive && settings) setPaper(parsePaperSize(settings.paper));
+      if (alive && settings?.paper) setPaper(settings.paper);
     });
-
     return () => {
       alive = false;
     };
   }, []);
-
-  // Точная подгонка текста по ширине (canvas), как GDI в C-службе.
-  const measureText = useMemo(() => createCanvasTextMeasurer(), []);
 
   // Подхват штрихкода из кнопки «копировать» на странице Ozon.
   //
@@ -56,8 +100,8 @@ export default function BarcodeGenerator() {
   // chrome.storage.local — окно расширения в момент клика обычно закрыто,
   // поэтому передача идёт через хранилище, а не напрямую.
   useEffect(() => {
-    chrome.storage.local.get([LAST_LABEL_KEY], (result: any) => {
-      const value = result?.[LAST_LABEL_KEY];
+    chrome.storage.local.get([LAST_LABEL_KEY], (res: any) => {
+      const value = res?.[LAST_LABEL_KEY];
       // Подставляем, только если пользователь ничего не вводил сам.
       if (typeof value === "string" && value) {
         setText((prev) => (prev ? prev : value));
@@ -81,26 +125,65 @@ export default function BarcodeGenerator() {
   const trimmed = text.trim();
   const isSample = !trimmed;
   const previewText = trimmed || SAMPLE_TEXT;
+  const mm = paperMm(paper);
 
-  // Строим SVG (или показываем ошибку для не-ASCII/пустого значения).
-  let svg: string | null = null;
-  let error: string | null = null;
+  // Генерация в WASM при вводе (с небольшой задержкой), как только движок загружен.
+  useEffect(() => {
+    let cancelled = false;
+    const check = validateQrText(previewText);
+    if (!check.ok || !check.qr) {
+      setResult(null);
+      setError(check.ok ? "Введите текст" : check.error);
+      setBusy(false);
+      return;
+    }
+    const qrValue = check.qr;
+    setError(null);
+    setBusy(true);
+    const timer = setTimeout(async () => {
+      try {
+        // Движок грузится лениво: wasm не качается, пока панель не понадобилась.
+        const engine = await import("@/engine/engine");
+        await engine.initEngine();
+        if (cancelled) return;
+        const built = engine.buildBarcode({ paper, text: qrValue }, { pbm: true });
+        if (cancelled) return;
+        if (!built.pbm || built.pbm.length === 0) {
+          throw new Error("Движок не вернул PBM-превью");
+        }
+        setResult({
+          tspl: built.tspl,
+          pbm: built.pbm,
+          width: built.width,
+          height: built.height,
+          image: parsePbm(built.pbm),
+        });
+      } catch (e) {
+        if (!cancelled) {
+          setResult(null);
+          setError(e instanceof Error ? e.message : String(e));
+        }
+      } finally {
+        if (!cancelled) setBusy(false);
+      }
+    }, 180);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [previewText, paper]);
 
-  try {
-    svg = buildQrLabelSvg(previewText, {
-      widthMm: paper.widthMm,
-      heightMm: paper.heightMm,
-      measureText,
-    }).svg;
-  } catch (e) {
-    error = e instanceof Error ? e.message : String(e);
-  }
+  // Превью перерисовывается при каждом новом результате генерации.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (canvas && result) drawPbm(canvas, result.image);
+  }, [result]);
 
-  const canPrint = !!svg && !error && !isSample;
+  const canPrint = !!result && !error && !isSample && !busy;
 
-  /** Печать из браузера: окно с тем же SVG + window.print(). */
+  /** Печать из браузера: окно с тем же растром + window.print(). */
   const printInBrowser = () => {
-    if (!svg || !canPrint) return;
+    if (!result || !canPrint) return;
 
     const w = window.open("", "_blank", "width=480,height=320");
     if (!w) {
@@ -108,36 +191,37 @@ export default function BarcodeGenerator() {
       return;
     }
 
+    const dataUrl = pbmToDataUrl(result.image);
     w.document.write(
       `<!doctype html><html><head><meta charset="utf-8"><title>QR-этикетка</title>` +
-        `<style>@page{size:${paper.widthMm}mm ${paper.heightMm}mm;margin:0}` +
+        `<style>@page{size:${mm.widthMm}mm ${mm.heightMm}mm;margin:0}` +
         `html,body{margin:0;padding:0;background:#fff}` +
-        `svg{display:block;width:${paper.widthMm}mm;height:${paper.heightMm}mm}</style>` +
-        `</head><body>${svg}<script>window.onload=()=>{window.print();}` +
+        `img{display:block;width:${mm.widthMm}mm;height:${mm.heightMm}mm;image-rendering:pixelated}</style>` +
+        `</head><body><img src="${dataUrl}"><script>window.onload=()=>{window.print();}` +
         `window.onafterprint=()=>window.close();<\/script></body></html>`,
     );
     w.document.close();
     setStatus({ kind: "ok", msg: "Открыто окно печати браузера" });
   };
 
-  /** Печать через приложение PrintNum (HTTP, C-служба на 127.0.0.1:5000). */
+  /** Печать через PrintNum: готовые TSPL-байты уходят в службу (`POST /print-raw`). */
   const printViaPrintNum = async () => {
-    if (!svg || !canPrint) return;
+    if (!result || !canPrint) return;
     setStatus({ kind: "idle" });
 
-    try {
-      const res = await sendServer.post("print-barcode", { text: trimmed });
-      setStatus(
-        res.ok
-          ? { kind: "ok", msg: "Отправлено в PrintNum" }
-          : { kind: "err", msg: `PrintNum вернул ошибку ${res.status}` },
-      );
-    } catch {
+    const res = await sendRawTspl(result.tspl);
+    if (res.ok) {
+      setStatus({ kind: "ok", msg: `Отправлено в PrintNum (${result.tspl.length} Б TSPL)` });
+      return;
+    }
+    if (res.status === 404 || res.status === 501) {
       setStatus({
         kind: "err",
-        msg: "PrintNum недоступен. Запущено ли приложение?",
+        msg: `Служба не поддерживает /print-raw (HTTP ${res.status}). Нужна TSPL-сборка службы (printnum-tspl-*).`,
       });
+      return;
     }
+    setStatus({ kind: "err", msg: res.error || "Ошибка отправки в PrintNum" });
   };
 
   return (
@@ -149,7 +233,7 @@ export default function BarcodeGenerator() {
           QR-этикетка ii
         </span>
         <span className="text-[10px] text-muted-foreground shrink-0">
-          {paper.widthMm}×{paper.heightMm} мм
+          {mm.widthMm}×{mm.heightMm} мм · WASM
         </span>
       </div>
 
@@ -171,27 +255,35 @@ export default function BarcodeGenerator() {
 
         {/* Превью */}
         <div className="relative flex items-center justify-center rounded-lg border border-dashed border-border bg-white p-2 min-h-16 overflow-hidden">
-          {svg ? (
-            <div
-              className="w-full [&>svg]:block [&>svg]:h-auto [&>svg]:w-full"
-              // SVG сгенерирован нами по фиксированной геометрии — вставка безопасна
-              dangerouslySetInnerHTML={{ __html: svg }}
+          {result ? (
+            <canvas
+              ref={canvasRef}
+              class="block max-w-full h-auto"
+              style={{ imageRendering: "pixelated" }}
             />
           ) : (
             <span className="text-[11px] text-muted-foreground">
-              {error ? `Ошибка: ${error}` : "Введите текст"}
+              {error ? `Ошибка: ${error}` : busy ? "Генерация…" : "Введите текст"}
             </span>
           )}
 
-          {isSample && svg && (
+          {isSample && result && (
             <span className="absolute right-2 top-2 rounded bg-black/5 px-1.5 py-0.5 text-[9px] text-muted-foreground">
               пример
             </span>
           )}
         </div>
 
+        {result && (
+          <span className="text-[10px] text-muted-foreground">
+            {result.width}×{result.height} px · TSPL {result.tspl.length} Б · PBM{" "}
+            {result.pbm.length} Б
+          </span>
+        )}
+
         <span className="text-[10px] text-muted-foreground">
-          QR слева и справа, последние 4 цифры — жирным. Печать выполняется приложением PrintNum.
+          QR слева и справа, последние 4 цифры — жирным. Этикетка строится в браузере (WASM), в
+          службу уходят готовые TSPL-байты.
         </span>
 
         {/* Кнопки печати */}

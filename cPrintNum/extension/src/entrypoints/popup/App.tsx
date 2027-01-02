@@ -7,7 +7,6 @@ import AutoPrintPanel from "./AutoPrintPanel";
 import RulesPanel from "./RulesPanel";
 import BarcodeGenerator from "./BarcodeGenerator";
 import DebtorsPanel from "./DebtorsPanel";
-import WasmPanel from "./WasmPanel";
 
 function App() {
   useEffect(() => {
@@ -31,9 +30,6 @@ function App() {
       <DebtorsPanel />
 
       <BarcodeGenerator />
-
-      {/* research/wasm-browser-tspl */}
-      <WasmPanel />
     </div>
   );
 }

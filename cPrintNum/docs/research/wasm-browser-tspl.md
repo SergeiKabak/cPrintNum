@@ -26,7 +26,7 @@
 
 ```
 extension (Chromium 109+)
-├── popup → «WASM-движок (исследование)»: текст/QR/настройки
+├── popup → «QR-этикетка ii»: текст/QR (и др. панели)
 │   ├── printnum_engine.wasm  ← собирается из cPrintNum/src/{qr,canvas,tspl,label}.c
 │   ├── engine.ts: buildTspl(params) → {tspl: Uint8Array, pbm: Uint8Array, w, h}
 │   ├── «Скачать .tspl»  (без службы; файл можно отдать принтеру вручную)
@@ -128,30 +128,40 @@ void pn_label_result_free(PnLabelResult *r);
   `400 too large`; `running=false` → `503 stopped` с возвратом `running=true`;
   без `previewDir` (stub-транспорт) → `200 OK` и `cmp` с `sent.bin`.
 
-### 3.4. Расширение — исследовательская панель
+### 3.4. Расширение — QR-этикетка ii через WASM (панель-эксперимент удалена)
 
-- `src/entrypoints/popup/WasmPanel.tsx` (отдельная панель, в `App.tsx`
-  подключается только в research-сборке / как «Исследование»):
-  поля текст/QR, выбор бумаги/шрифта, превью из PBM (canvas), кнопки
-  «Скачать .tspl», «Скачать .pbm», «Отправить в службу (/print-raw)».
+По итогам проверки на реальном ПК: BT SPP на компьютере не поднялся (COM-порт
+не появился/не соединился), поэтому Web Serial (`serialTransport.ts`) и
+план Web Bluetooth убраны. Отдельная панель «TSPL-движок (WASM, исследование)»
+(`WasmPanel.tsx`) удалена, а её возможности переехали в штатную панель
+**«QR-этикетка ii»**:
+
+- `src/entrypoints/popup/BarcodeGenerator.tsx`: этикетка `[QR] ii… [QR]`
+  строится в браузере WASM-движком `buildBarcode()` (`engine.ts`), превью —
+  точный PBM-растр из движка (canvas) вместо SVG-дубликата `qrLabel.ts`
+  (файл удалён); дебаунс 180 мс, ленивая загрузка wasm; валидация текста —
+  `validateQrText` (только ASCII 32–126);
+- «Печать через PrintNum» → готовые TSPL-байты уходят в службу
+  `POST /print-raw` (служба — только транспорт); при `404/501` (GDI-служба
+  без `/print-raw`) показывается подсказка про TSPL-сборку;
+- «Печать из браузера» → окно `window.print()` с PNG-растром из того же PBM
+  (размер страницы в мм по `paper`);
 - `src/utils/printTransport.ts`: `sendRawTspl(bytes)` (POST /print-raw с
-  таймаутом), `downloadTsplFile(bytes, name)`, `parsePbm`, а также
-  `validateCellText`/`validateQrText` — те же правила, что у `POST /print-number`
-  (сам движок `pn_label_build` формат не валидирует).
-- `src/utils/serialTransport.ts` — **печать по BT SPP / COM через Web Serial**:
-  принтер паруется в ОС и виден как виртуальный COM-порт (Windows:
-  «Standard Serial over Bluetooth link (COMx)», macOS: `/dev/cu.BT-…`, Linux:
-  rfcomm), в панели кнопка «Печать по BT/COM (Web Serial)» → `requestPort()` →
-  запись TSPL-байтов чанками (1024 Б, таймаут 60 с, прогресс) → закрытие порта.
-  Работает только в Chromium 89+ и secure context (попап расширения подходит);
-  Web Bluetooth (BLE GATT) **не реализован** — принтер IP-802BT поддерживает
-  SPP (он быстрее и не требует UUID-профилей).
-- Ничего не меняем в существующем автопечати/настройках — только добавление.
+  таймаутом и `status` в ошибке), `downloadTsplFile`, `parsePbm`,
+  `validateCellText`/`validateQrText`;
+- существующая автопечать/настройки не менялись.
+
+Проверено в Chromium 156 (headless, распакованное расширение):
+панель «QR-этикетка ii» строит превью 344×200 (TSPL 8686 Б, PBM 8611 Б) для
+`ii19382868529`, «Печать через PrintNum» → `label_*.bin` в `previewDir`
+**байт-в-байт совпадает** с нативным `wasm/native_barcode_dump`
+(`pn_barcode_build`), не-ASCII ввод отклоняется, JS-исключений 0.
 
 ## 4. Что НЕ входит в эксперимент
 
-- WebUSB / Web Serial (это следующий шаг после B; нужен реальный принтер и
-  драйверные проверки).
+- WebUSB / Web Serial / Web Bluetooth — отложено: BT SPP на тестовом ПК не
+  поднялся (COM-порт не соединился); при необходимости вернёмся к native
+  `serial:COMx` в службе или к BLE GATT на реальном принтере.
 - Изменения в `release.yml`/`ci.yml`/`main` (слияние ветки — отдельное решение).
 - Исправление P0-1 (CORS/Origin-токен) — в плане улучшений.
 - GDI-служба `printnum-win7.c`.
@@ -230,6 +240,7 @@ node --test tests/printTransport.test.mjs   # 9 тестов: parsePbm, sendRawT
 | Что | Где |
 |---|---|
 | Отчёты исполнителей (W1 движок, W2 WASM, W3 расширение, W4 `/print-raw`) | `~/work/wasm-reports/w1-engine.md` … `w4-print-raw.md` |
+| Итерации: exp.1 — WASM+панель; exp.2 — Web Serial (SPP); exp.3 — QR-этикетка ii через WASM, панель/Web Serial убраны | теги `v2.6.3-wasm-exp.1/.2/.3` |
 | Независимая проверка (QC): H1–H6, e2e в Chromium, чек-лист ручной проверки | `~/work/wasm-reports/qc-review.md` |
 | Итоговая сводка | `~/work/wasm-reports/RESULT.md` |
 

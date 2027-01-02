@@ -70,7 +70,7 @@
 | P2-9 | **Windows smoke не покрывает** `/papers`, `/listPrinters`, `/status-printer`, `/service*`, `/update/extension` (валидация), OPTIONS, TSPL exe | `ci.yml:148-211` | расширить шаги; добавить прогон TSPL-сборки `dist/printnum-win7.exe` (CLI + API + previewDir) | 1–2 часа |
 | P2-10 | **`\|\| true` при проверке предупреждений GDI** — код возврата компилятора игнорируется; флаги отличаются от `build.sh` | `ci.yml:64-75` | честный `-Werror` (или `set -o pipefail` + проверка кода) и те же флаги, что в `build.sh` | 0.5 часа |
 | P2-11 | **Нет проверки синтаксиса `.ps1`** и `install.ps1` не сверяет `SHA256SUMS` | `scripts/install.ps1:204-208`, `ci.yml` | парсинг `.ps1` через PowerShell Parser в CI; сверка хэшей при установке; явное требование PS 5.1/WMF для Win7 | 1 час |
-| P2-12 | **Нет тестов JS-логики** (`ozonRules`, `updateCheck.compareVersions`, `debtors`, `qrLabel`, `normalizeAutoPrint`) | `extension/package.json`, `ci.yml:279-339` | добавить vitest/node:test + скрипт `npm test`, прогнать в CI | 0.5–1 день |
+| P2-12 | **Нет тестов JS-логики** (`ozonRules`, `updateCheck.compareVersions`, `debtors`, `printTransport`, `normalizeAutoPrint`) | `extension/package.json`, `ci.yml:279-339` | добавить vitest/node:test + скрипт `npm test`, прогнать в CI | 0.5–1 день |
 | P2-13 | **Нет `concurrency`/кэша apt**, `actions/download-artifact@v4` даёт deprecation-предупреждение Node 20 | `ci.yml`, `release.yml` | кэш apt, обновить версии actions | 0.5 часа |
 
 ---

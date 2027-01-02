@@ -1,5 +1,5 @@
 /**
- * Тесты тонкого транспорта WASM-панели (`src/utils/printTransport.ts`).
+ * Тесты тонкого транспорта WASM-движка (`src/utils/printTransport.ts`).
  *
  * Модуль написан для браузера (`@/utils/api` → `import.meta.env`), поэтому
  * перед импортом он собирается esbuild'ом во временный файл. Запросы
@@ -127,7 +127,9 @@ test("sendRawTspl: текст ошибки службы попадает в erro
   const mock = mockFetch(() => reply(503, "stopped\n"));
   try {
     const result = await transport.sendRawTspl(Uint8Array.of(1));
-    assert.deepEqual(result, { ok: false, error: "stopped" });
+    assert.equal(result.ok, false);
+    assert.equal(result.error, "stopped");
+    assert.equal(result.status, 503);
   } finally {
     mock.restore();
   }
