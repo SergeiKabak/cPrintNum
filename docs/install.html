@@ -64,6 +64,11 @@
       <td>Принтер этикеток с драйвером Windows (203 dpi, 43×25 мм); доступ к <code>turbo-pvz.ozon.ru</code></td>
     </tr>
     <tr>
+      <td>Windows 7 SP1 x64 и новее (служба Windows)</td>
+      <td>служба Windows (SCM) <code>PrintNum</code> — автозапуск при загрузке</td>
+      <td><code>install.ps1 -Service</code> или <code>printnum-win7.exe --install-service</code>; нужны права администратора; служба работает без входа пользователя</td>
+    </tr>
+    <tr>
       <td>Windows 7 SP1 x64 и новее (TSPL)</td>
       <td><code>printnum-tspl-&lt;версия&gt;-windows.exe</code></td>
       <td>TSPL-принтер (USB или спулер); та же ОС и браузер</td>
@@ -92,12 +97,13 @@
     <li>Скрипт скачает архив, распакует в <code>%LOCALAPPDATA%\PrintNum</code>, запустит службу, откроет <code>chrome://extensions</code> и скопирует путь к папке расширения в буфер.</li>
     <li>В открывшемся окне: «Режим разработчика» → «Загрузить распакованное» → вставить путь из буфера.</li>
   </ol>
-  <div class="warn">Права администратора не нужны. Скрипт скачивает только с GitHub, ничего не пишет в реестр и не ставит службу Windows. Скрипт только для Windows; на macOS и Linux — см. раздел ниже. По умолчанию ставится GDI-служба; TSPL-движок на Windows включается параметром <code>-Engine tspl</code> (тогда нужны также <code>printnum-tspl-&lt;версия&gt;-windows.exe</code> и отдельно распакованное расширение).</div>
+  <div class="warn">Для обычного запуска права администратора не нужны. Для установки службы Windows запустите <code>install.ps1 -Service</code> от администратора (или <code>printnum-win7.exe --install-service</code>): служба <code>PrintNum</code> встанет в автозапуск при загрузке компьютера. Без ключа <code>-Service</code> скрипт скачивает только с GitHub и запускает exe фоновым процессом. Скрипт только для Windows; на macOS и Linux — см. раздел ниже. По умолчанию ставится GDI-служба; TSPL-движок на Windows включается параметром <code>-Engine tspl</code> (тогда нужны также <code>printnum-tspl-&lt;версия&gt;-windows.exe</code> и отдельно распакованное расширение).</div>
 
   <h2>Вручную (Windows)</h2>
   <ol class="steps">
     <li>Скачайте <code>PrintNum-&lt;версия&gt;-windows.zip</code> и распакуйте в любую папку (например, <code>C:\PrintNum</code>).</li>
     <li>Запустите <code>printnum-win7.exe</code> — это служба печати, окна нет. Брандмауэр: разрешить для частных сетей.<br>
+        Чтобы служба стартовала при загрузке без входа в систему, выполните в PowerShell от администратора <code>.\printnum-win7.exe --install-service</code> (то же делает <code>install.ps1 -Service</code>).<br>
         Проверка: откройте <a href="http://127.0.0.1:5000/">http://127.0.0.1:5000/</a> — должен быть ответ службы.</li>
     <li>Откройте <code>chrome://extensions</code> (или <code>edge://extensions</code>, <code>opera://extensions</code>).</li>
     <li>Включите «Режим разработчика» и нажмите «Загрузить распакованное», выберите папку <code>extension</code> рядом с exe.</li>
@@ -174,7 +180,7 @@
   <h2>Автозагрузка службы</h2>
   <table>
     <tr><th>Платформа</th><th>Команда</th><th>Что создаётся</th></tr>
-    <tr><td>Windows (GDI и TSPL)</td><td><code>POST /service/install</code></td><td>Задача Планировщика задач <code>PrintNum</code> (запуск при старте, fallback при входе)</td></tr>
+    <tr><td>Windows (GDI и TSPL)</td><td><code>install.ps1 -Service</code>, <code>printnum-win7.exe --install-service</code> или <code>POST /service/install</code></td><td>Служба Windows (SCM) <code>PrintNum</code>, автозапуск при загрузке (работает без входа пользователя); нужны права администратора. Старые задача Планировщика и <code>Startup\PrintNum.cmd</code> удаляются</td></tr>
     <tr><td>macOS</td><td><code>POST /service/install</code></td><td>LaunchAgent <code>~/Library/LaunchAgents/com.printnum.service.plist</code> (<code>RunAtLoad</code>, после входа пользователя)</td></tr>
     <tr><td>Linux</td><td><code>POST /service/install</code></td><td>Пока заглушка: возвращает <code>{"ok": true}</code>, ничего не устанавливает — настройте автозагрузку вручную</td></tr>
   </table>
@@ -191,7 +197,7 @@
     <tr><td>Этикетка серая / бледная</td><td>203 dpi и минимальный размер контрольной клетки 2 px — не уменьшайте плотность</td></tr>
     <tr><td>Ничего не происходит на скане</td><td>перезагрузить вкладку Ozon после установки/обновления расширения</td></tr>
     <tr><td>Автообновление не работает (<code>501</code> / ошибка)</td><td>на Windows TSPL-сборке <code>/update/extension</code> не реализован — обновите расширение вручную; на macOS/Linux проверьте связь с GitHub Releases</td></tr>
-    <tr><td>Нужны логи</td><td><code>%APPDATA%\PrintNum\log.txt</code> (Windows), <code>~/Library/Application Support/PrintNum/log.txt</code> (macOS), <code>~/.config/PrintNum/log.txt</code> (Linux) — служба пишет туда каждый запуск и ошибки печати</td></tr>
+    <tr><td>Нужны логи</td><td><code>%APPDATA%\PrintNum\log.txt</code> при обычном запуске или <code>%ProgramData%\PrintNum\log.txt</code> для службы Windows (<code>PrintNum</code>); macOS — <code>~/Library/Application Support/PrintNum/log.txt</code>; Linux — <code>~/.config/PrintNum/log.txt</code> — служба пишет туда каждый запуск и ошибки печати</td></tr>
   </table>
 
   <p class="muted">Политика конфиденциальности: <a href="privacy.html">privacy.html</a> · Исходный код: <a href="https://github.com/SergeiKabak/cPrintNum">github.com/SergeiKabak/cPrintNum</a></p>

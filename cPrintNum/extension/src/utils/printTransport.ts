@@ -145,3 +145,47 @@ export function parsePbm(bytes: Uint8Array): PbmImage {
 
   return { width, height, data: bytes.slice(pos, pos + needed) };
 }
+
+export type CellTextResult = { ok: true; clean: string } | { ok: false; error: string };
+
+/**
+ * Проверка и очистка номера ячейки — те же правила, что у `POST /print-number`
+ * (`src/main.c`): допустимы цифры, «-» и пробел, минимум одна цифра; после
+ * удаления пробелов — `-?` + 1–4 цифры, опционально `-` и ещё 1–4 цифры.
+ *
+ * Движок (`pn_label_build`) формат не проверяет, поэтому исследовательская
+ * панель валидирует ввод сама — иначе она строила бы этикетку из текста,
+ * который штатная служба отклоняет (`not a cell number`, `cell digits 1..4`).
+ */
+export function validateCellText(raw: string): CellTextResult {
+  let hasDigit = false;
+  let okChars = raw.length > 0;
+  for (const ch of raw) {
+    if (ch >= "0" && ch <= "9") hasDigit = true;
+    else if (ch !== "-" && ch !== " ") okChars = false;
+  }
+  if (!okChars || !hasDigit) {
+    return { ok: false, error: "Не номер ячейки: допустимы цифры, «-» и пробел" };
+  }
+
+  const clean = raw.replace(/[^0-9-]/g, "");
+  if (!/^-?\d{1,4}(-\d{1,4})?$/.test(clean)) {
+    return { ok: false, error: "Номер ячейки: 1–4 цифры в каждой части (например 163-1 или -88)" };
+  }
+  return { ok: true, clean };
+}
+
+export type QrTextResult = { ok: true; qr: string | null } | { ok: false; error: string };
+
+/** Проверка QR-строки: пусто — допустимо (`null`), иначе только ASCII 32–126. */
+export function validateQrText(raw: string): QrTextResult {
+  const value = raw.trim();
+  if (!value) return { ok: true, qr: null };
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 32 || code >= 127) {
+      return { ok: false, error: "QR: только ASCII-символы (32–126)" };
+    }
+  }
+  return { ok: true, qr: value };
+}

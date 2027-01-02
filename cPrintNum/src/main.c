@@ -38,6 +38,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winsvc.h>
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -87,9 +88,18 @@ typedef int pn_socket_t;
 #endif
 
 #ifdef _WIN32
-static BOOL pn_task_exists(void);
-static BOOL pn_task_install(char *out_path, size_t cap);
-static BOOL pn_task_uninstall(void);
+#define PN_SERVICE_NAME L"PrintNum"
+
+static int  g_is_service = 0;      /* процесс запущен SCM */
+static LONG g_stop_flag = 0;       /* Interlocked: 1 = пора завершать accept */
+static SERVICE_STATUS_HANDLE g_svc_handle = NULL;
+static SERVICE_STATUS g_svc_status;
+
+static void run_server(void);
+static int pn_service_installed(void);
+static int pn_service_register(int start_now);
+static int pn_service_unregister(int stop_first);
+static void pn_service_cleanup_legacy(void);
 #endif
 
 // ============================================================
@@ -664,6 +674,22 @@ static void get_config_dir(char *out, size_t cap) {
         return;
     }
 #ifdef _WIN32
+    if (g_is_service) {
+        /* Служба Windows (LOCAL SYSTEM) не имеет пользовательского APPDATA —
+           общий конфиг и лог держим в %ProgramData%\PrintNum. */
+        wchar_t wpd[PATH_CAP];
+        DWORD n = GetEnvironmentVariableW(L"ProgramData", wpd, (DWORD)PATH_CAP);
+        if (n > 0 && n < (DWORD)PATH_CAP) {
+            char pd[PATH_CAP];
+            if (wide_to_utf8(wpd, pd, (int)sizeof(pd)) == 0) {
+                str_copy(out, cap, pd);
+                str_append(out, cap, "\\PrintNum");
+                return;
+            }
+        }
+        str_copy(out, cap, "C:\\ProgramData\\PrintNum");
+        return;
+    }
     {
         wchar_t wapp[PATH_CAP];
         DWORD n = GetEnvironmentVariableW(L"APPDATA", wapp, (DWORD)PATH_CAP);
@@ -942,6 +968,230 @@ static int cfg_save(void) {
     cfg_to_json_jb(&jb, &g_cfg, 0);
     return write_text_file(path, json);
 }
+
+#ifdef _WIN32
+// ============================================================
+// Windows service (SCM)
+// ============================================================
+
+static int pn_stop_requested(void) {
+    return InterlockedCompareExchange(&g_stop_flag, 0, 0) != 0;
+}
+
+static BOOL pn_run_cmd_wait(char *cmdline, DWORD *out_code) {
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE,
+                             CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    if (!ok) return FALSE;
+    DWORD wait = WaitForSingleObject(pi.hProcess, 15000);
+    DWORD code = 1;
+    if (wait == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (out_code) *out_code = code;
+    return wait == WAIT_OBJECT_0;
+}
+
+/* Убирает старую автозагрузку v2.6.0 (задача планировщика PrintNum). */
+static void pn_service_cleanup_legacy(void) {
+    char cmd[512];
+    DWORD code = 1;
+    str_copy(cmd, sizeof(cmd), "schtasks.exe /Query /TN \"PrintNum\"");
+    if (!pn_run_cmd_wait(cmd, &code) || code != 0) return;
+    str_copy(cmd, sizeof(cmd), "schtasks.exe /Delete /TN \"PrintNum\" /F");
+    pn_run_cmd_wait(cmd, &code);
+}
+
+static int pn_service_installed(void) {
+    SC_HANDLE mgr = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!mgr) return 0;
+    SC_HANDLE svc = OpenServiceW(mgr, PN_SERVICE_NAME, SERVICE_QUERY_STATUS);
+    int ok = (svc != NULL);
+    if (svc) CloseServiceHandle(svc);
+    CloseServiceHandle(mgr);
+    return ok;
+}
+
+static void pn_build_bin_path(wchar_t *out, size_t cap, const wchar_t *exe) {
+    size_t n = 0;
+    out[0] = 0;
+    if (cap < 4) return;
+    out[n++] = L'"';
+    for (size_t i = 0; exe[i] && n + 14 < cap; i++) out[n++] = exe[i];
+    out[n++] = L'"';
+    {
+        static const wchar_t suffix[] = L" --service";
+        for (size_t i = 0; suffix[i] && n + 1 < cap; i++) out[n++] = suffix[i];
+    }
+    out[n] = 0;
+}
+
+static int pn_service_register(int start_now) {
+    wchar_t exe[PATH_CAP];
+    DWORD n = GetModuleFileNameW(NULL, exe, PATH_CAP);
+    if (n == 0 || n >= PATH_CAP) {
+        log_line("service_register: GetModuleFileNameW failed");
+        return 0;
+    }
+
+    wchar_t bin[PATH_CAP + 64];
+    pn_build_bin_path(bin, PATH_CAP + 64, exe);
+
+    SC_HANDLE mgr = OpenSCManagerW(NULL, NULL,
+                                   SC_MANAGER_CREATE_SERVICE |
+                                   SC_MANAGER_CONNECT);
+    if (!mgr) {
+        log_line("service_register: OpenSCManager failed (нужны права администратора)");
+        return 0;
+    }
+
+    SC_HANDLE svc = OpenServiceW(mgr, PN_SERVICE_NAME, SERVICE_ALL_ACCESS);
+    int ok = 0;
+    if (svc) {
+        ok = ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS,
+                                  SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                                  bin, NULL, NULL, NULL, NULL, NULL,
+                                  L"PrintNum") != 0;
+    } else {
+        svc = CreateServiceW(mgr, PN_SERVICE_NAME, L"PrintNum",
+                             SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
+                             SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                             bin, NULL, NULL, NULL, NULL, NULL);
+        ok = (svc != NULL);
+    }
+    if (!ok) {
+        log_line("service_register: не удалось создать/обновить службу PrintNum");
+        if (svc) CloseServiceHandle(svc);
+        CloseServiceHandle(mgr);
+        return 0;
+    }
+
+    SERVICE_DESCRIPTIONW desc;
+    desc.lpDescription =
+        L"PrintNum — служба печати этикеток ячеек и QR (HTTP 127.0.0.1:5000)";
+    ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
+
+    if (start_now) {
+        if (!StartServiceW(svc, 0, NULL)) {
+            if (GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
+                log_line("service_register: служба установлена, но не запущена");
+        }
+    }
+
+    CloseServiceHandle(svc);
+    CloseServiceHandle(mgr);
+    pn_service_cleanup_legacy();
+    log_line("service_register: служба PrintNum установлена (автозапуск)");
+    return 1;
+}
+
+static int pn_service_unregister(int stop_first) {
+    SC_HANDLE mgr = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!mgr) {
+        log_line("service_unregister: OpenSCManager failed (нужны права администратора)");
+        return 0;
+    }
+    SC_HANDLE svc = OpenServiceW(mgr, PN_SERVICE_NAME,
+                                 SERVICE_STOP | DELETE | SERVICE_QUERY_STATUS);
+    if (!svc) {
+        DWORD e = GetLastError();
+        CloseServiceHandle(mgr);
+        return e == ERROR_SERVICE_DOES_NOT_EXIST;
+    }
+    if (stop_first) {
+        SERVICE_STATUS st;
+        if (ControlService(svc, SERVICE_CONTROL_STOP, &st)) {
+            for (int i = 0; i < 60; i++) {
+                SERVICE_STATUS cur;
+                if (!QueryServiceStatus(svc, &cur)) break;
+                if (cur.dwCurrentState == SERVICE_STOPPED) break;
+                Sleep(100);
+            }
+        }
+    }
+    int ok = DeleteService(svc) != 0;
+    if (!ok && GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE) ok = 1;
+    CloseServiceHandle(svc);
+    CloseServiceHandle(mgr);
+    if (ok) log_line("service_unregister: служба PrintNum удалена");
+    return ok;
+}
+
+static VOID WINAPI service_ctrl_handler(DWORD ctrl) {
+    switch (ctrl) {
+        case SERVICE_CONTROL_STOP:
+        case SERVICE_CONTROL_SHUTDOWN:
+            if (g_svc_status.dwCurrentState != SERVICE_STOP_PENDING) {
+                g_svc_status.dwCurrentState = SERVICE_STOP_PENDING;
+                g_svc_status.dwControlsAccepted = 0;
+                g_svc_status.dwCheckPoint = 0;
+                g_svc_status.dwWaitHint = 8000;
+                SetServiceStatus(g_svc_handle, &g_svc_status);
+                InterlockedExchange(&g_stop_flag, 1);
+            }
+            break;
+        case SERVICE_CONTROL_INTERROGATE:
+            SetServiceStatus(g_svc_handle, &g_svc_status);
+            break;
+        default:
+            break;
+    }
+}
+
+static VOID WINAPI service_main(DWORD argc, LPWSTR *argv) {
+    (void)argc;
+    (void)argv;
+    g_is_service = 1;
+    InterlockedExchange(&g_stop_flag, 0);
+
+    g_svc_handle = RegisterServiceCtrlHandlerW(PN_SERVICE_NAME,
+                                               service_ctrl_handler);
+    if (!g_svc_handle) return;
+
+    memset(&g_svc_status, 0, sizeof(g_svc_status));
+    g_svc_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svc_status.dwCurrentState = SERVICE_START_PENDING;
+    g_svc_status.dwCheckPoint = 1;
+    g_svc_status.dwWaitHint = 3000;
+    SetServiceStatus(g_svc_handle, &g_svc_status);
+
+    log_line("=== PrintNum service starting ===");
+
+    g_svc_status.dwCurrentState = SERVICE_RUNNING;
+    g_svc_status.dwControlsAccepted =
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    g_svc_status.dwCheckPoint = 0;
+    g_svc_status.dwWaitHint = 0;
+    SetServiceStatus(g_svc_handle, &g_svc_status);
+
+    run_server();
+
+    g_svc_status.dwCurrentState = SERVICE_STOPPED;
+    g_svc_status.dwControlsAccepted = 0;
+    g_svc_status.dwCheckPoint = 0;
+    g_svc_status.dwWaitHint = 0;
+    SetServiceStatus(g_svc_handle, &g_svc_status);
+}
+
+static int start_service_dispatcher(void) {
+    SERVICE_TABLE_ENTRYW table[2];
+    table[0].lpServiceName = (LPWSTR)PN_SERVICE_NAME;
+    table[0].lpServiceProc = service_main;
+    table[1].lpServiceName = NULL;
+    table[1].lpServiceProc = NULL;
+    if (StartServiceCtrlDispatcherW(table)) return 1;
+    g_is_service = 0;
+    return 0;
+}
+#endif /* _WIN32 */
 
 // ============================================================
 // Label params (Config -> переносимый движок label.c)
@@ -1965,7 +2215,7 @@ static void handle_request(pn_socket_t s, Request *r) {
         }
         if (strcmp(r->path, "/service") == 0) {
 #ifdef _WIN32
-            send_json(s, 200, pn_task_exists()
+            send_json(s, 200, pn_service_installed()
                 ? "{\"installed\": true}"
                 : "{\"installed\": false}");
 #elif defined(__APPLE__)
@@ -2222,19 +2472,14 @@ static void handle_request(pn_socket_t s, Request *r) {
         }
         if (strcmp(r->path, "/service/install") == 0) {
 #ifdef _WIN32
-            char path[256];
-            path[0] = 0;
-            if (!pn_task_install(path, sizeof(path))) {
-                send_json(s, 500, "{\"error\": \"ошибка установки\"}");
+            /* Из работающего процесса только регистрируем службу:
+               второй экземпляр занял бы тот же порт 5000. */
+            if (!pn_service_register(0)) {
+                send_json(s, 500,
+                          "{\"error\": \"не удалось установить службу (нужны права администратора)\"}");
                 return;
             }
-            {
-                char body[512];
-                str_copy(body, sizeof(body), "{\"ok\": true, \"path\": \"");
-                str_append(body, sizeof(body), path);
-                str_append(body, sizeof(body), "\"}");
-                send_json(s, 200, body);
-            }
+            send_json(s, 200, "{\"ok\": true}");
 #elif defined(__APPLE__)
             {
                 char path[PATH_CAP];
@@ -2257,17 +2502,24 @@ static void handle_request(pn_socket_t s, Request *r) {
         }
         if (strcmp(r->path, "/service/uninstall") == 0) {
 #ifdef _WIN32
-            if (!pn_task_uninstall()) {
-                send_json(s, 500, "{\"error\": \"ошибка удаления\"}");
+            int was_service = g_is_service;
+            int ok = pn_service_unregister(!was_service);
+            if (ok) pn_service_cleanup_legacy();
+            if (!ok) {
+                send_json(s, 500, "{\"error\": \"ошибка удаления службы\"}");
                 return;
             }
+            send_json(s, 200, "{\"ok\": true}");
+            if (was_service) InterlockedExchange(&g_stop_flag, 1);
 #elif defined(__APPLE__)
             if (pn_mac_autostart_uninstall() != 0) {
                 send_json(s, 500, "{\"error\": \"ошибка удаления\"}");
                 return;
             }
-#endif
             send_json(s, 200, "{\"ok\": true}");
+#else
+            send_json(s, 200, "{\"ok\": true}");
+#endif
             return;
         }
         send_json(s, 404, "{\"error\": \"not found\"}");
@@ -2276,82 +2528,6 @@ static void handle_request(pn_socket_t s, Request *r) {
 
     send_json(s, 405, "{\"error\": \"method not allowed\"}");
 }
-
-// ============================================================
-// Автозагрузка через планировщик задач Windows (TSPL-служба)
-// ============================================================
-
-#ifdef _WIN32
-static BOOL pn_run_cmd_wait(char *cmdline, DWORD *out_code) {
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si));
-    memset(&pi, 0, sizeof(pi));
-    si.cb = sizeof(si);
-    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE,
-                             CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
-    if (!ok) return FALSE;
-    DWORD wait = WaitForSingleObject(pi.hProcess, 15000);
-    DWORD code = 1;
-    if (wait == WAIT_OBJECT_0) {
-        GetExitCodeProcess(pi.hProcess, &code);
-    } else {
-        TerminateProcess(pi.hProcess, 1);
-    }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    if (out_code) *out_code = code;
-    return wait == WAIT_OBJECT_0;
-}
-
-static BOOL pn_task_exists(void) {
-    char cmd[512];
-    str_copy(cmd, sizeof(cmd), "schtasks.exe /Query /TN \"PrintNum\"");
-    DWORD code = 1;
-    if (!pn_run_cmd_wait(cmd, &code)) return FALSE;
-    return code == 0;
-}
-
-static BOOL pn_task_create(const char *trigger) {
-    char exe[1024];
-    char cmd[2048];
-    DWORD n = GetModuleFileNameA(NULL, exe, sizeof(exe));
-    if (n == 0 || n >= sizeof(exe)) return FALSE;
-    str_copy(cmd, sizeof(cmd), "schtasks.exe /Create /TN \"PrintNum\" /TR \"\\\"");
-    str_append(cmd, sizeof(cmd), exe);
-    str_append(cmd, sizeof(cmd), "\\\" --service\" /SC ");
-    str_append(cmd, sizeof(cmd), trigger);
-    str_append(cmd, sizeof(cmd), " /F");
-    DWORD code = 1;
-    return pn_run_cmd_wait(cmd, &code) && code == 0;
-}
-
-static BOOL pn_task_install(char *out_path, size_t cap) {
-    const char *trigger = "ONSTART";
-    BOOL ok = pn_task_create(trigger);
-    if (!ok) {
-        trigger = "ONLOGON";
-        ok = pn_task_create(trigger);
-    }
-    if (!ok) return FALSE;
-    if (out_path && cap) {
-        str_copy(out_path, cap, "Task Scheduler: PrintNum (");
-        str_append(out_path, cap, trigger);
-        str_append(out_path, cap, ")");
-    }
-    return TRUE;
-}
-
-static BOOL pn_task_uninstall(void) {
-    if (pn_task_exists()) {
-        char cmd[512];
-        str_copy(cmd, sizeof(cmd), "schtasks.exe /Delete /TN \"PrintNum\" /F");
-        DWORD code = 1;
-        if (!pn_run_cmd_wait(cmd, &code) || code != 0) return FALSE;
-    }
-    return !pn_task_exists();
-}
-#endif
 
 // ============================================================
 // Server
@@ -2420,6 +2596,19 @@ static void run_server(void) {
     }
 
     for (;;) {
+#ifdef _WIN32
+        if (pn_stop_requested()) break;
+        {
+            fd_set rfds;
+            struct timeval tv;
+            FD_ZERO(&rfds);
+            FD_SET(listener, &rfds);
+            tv.tv_sec = 0;
+            tv.tv_usec = 250000;
+            if (select(0, &rfds, NULL, NULL, &tv) <= 0) continue;
+            if (!FD_ISSET(listener, &rfds)) continue;
+        }
+#endif
         pn_socket_t client = accept(listener, NULL, NULL);
         if (client == PN_INVALID_SOCKET) {
 #ifndef _WIN32
@@ -2436,6 +2625,11 @@ static void run_server(void) {
         }
         pn_closesocket(client);
     }
+#ifdef _WIN32
+    pn_closesocket(listener);
+    WSACleanup();
+    log_line("=== Service stopped ===");
+#endif
 }
 
 // ============================================================
@@ -2446,6 +2640,8 @@ static void print_usage(void) {
     fprintf(stderr,
             "Usage:\n"
             "  pn [--service]                      run HTTP server (127.0.0.1:5000)\n"
+            "  pn --install-service                install Windows service PrintNum (admin)\n"
+            "  pn --uninstall-service              remove Windows service PrintNum (admin)\n"
             "  pn --tspl-dump <text> <qr|-> <file.tspl>\n"
             "  pn --pbm <text> <qr|-> <file.pbm>\n"
             "  pn --list-printers\n");
@@ -2532,11 +2728,26 @@ static int cli_list_printers(void) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    if (argc > 1 && strcmp(argv[1], "--install-service") == 0)
+        return pn_service_register(1) ? 0 : 1;
+    if (argc > 1 && strcmp(argv[1], "--uninstall-service") == 0) {
+        int ok = pn_service_unregister(1);
+        if (ok) pn_service_cleanup_legacy();
+        return ok ? 0 : 1;
+    }
+#endif
     if (argc <= 1) {
+#ifdef _WIN32
+        if (start_service_dispatcher()) return 0;
+#endif
         run_server();
         return 0;
     }
     if (strcmp(argv[1], "--service") == 0) {
+#ifdef _WIN32
+        if (start_service_dispatcher()) return 0;
+#endif
         run_server();
         return 0;
     }

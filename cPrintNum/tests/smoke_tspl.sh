@@ -167,6 +167,35 @@ CODE=$(curl -s --max-time 5 -o "$WORK_DIR/print-raw-empty.txt" -w '%{http_code}'
 [ "$CODE" = "400" ] || fail "POST /print-raw пустое тело: ожидался 400, получен $CODE"
 [ "$(tr -d '\r\n' < "$WORK_DIR/print-raw-empty.txt")" = "empty" ] || fail "POST /print-raw пустое тело: ответ не empty"
 
+# POST /print-raw без Content-Length -> 411 length required (без тихого усечения)
+if command -v python3 >/dev/null 2>&1; then
+    CODE=$(python3 - "$BASE" <<'PY'
+import socket, sys, urllib.parse
+
+u = urllib.parse.urlparse(sys.argv[1])
+s = socket.create_connection((u.hostname, u.port), timeout=5)
+s.sendall(
+    b"POST /print-raw HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    b"Content-Type: application/octet-stream\r\n\r\nABC"
+)
+data = b""
+s.settimeout(2)
+try:
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+except Exception:
+    pass
+s.close()
+first = data.split(b"\r\n", 1)[0].decode("latin1", "replace").split()
+sys.stdout.write(first[1] if len(first) > 1 else "?")
+PY
+)
+    [ "$CODE" = "411" ] || fail "POST /print-raw без Content-Length: ожидался 411, получен $CODE"
+fi
+
 # POST /print-raw с телом > 262144 -> 400 too large
 head -c 262145 /dev/zero > "$WORK_DIR/too_big.bin"
 CODE=$(curl -s --max-time 15 -o "$WORK_DIR/print-raw-big.txt" -w '%{http_code}' \

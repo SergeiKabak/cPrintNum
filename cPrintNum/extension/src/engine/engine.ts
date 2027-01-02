@@ -106,9 +106,7 @@ let engine: EngineExports | null = null;
 let enginePromise: Promise<void> | null = null;
 
 /** Загружает модуль из байтов (ArrayBuffer/Uint8Array). Импортов у модуля нет. */
-export async function initEngineFromBytes(
-  bytes: ArrayBuffer | Uint8Array,
-): Promise<void> {
+export async function initEngineFromBytes(bytes: ArrayBuffer | Uint8Array): Promise<void> {
   const source = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   const result = await WebAssembly.instantiate(source, {});
   engine = result.instance.exports as unknown as EngineExports;
@@ -152,15 +150,23 @@ function clampInt(value: number, min: number, max: number): number {
 }
 
 /** Миллиметры → фикс-точка (как в Config службы) с теми же клампами. */
-function mmToFixed(value: number | undefined, scale: number, fallbackMm: number,
-                   min: number, max: number): number {
+function mmToFixed(
+  value: number | undefined,
+  scale: number,
+  fallbackMm: number,
+  min: number,
+  max: number,
+): number {
   // В службе json_long не читает отрицательные числа — остаётся дефолт.
   const mm = value === undefined || !Number.isFinite(value) || value < 0 ? fallbackMm : value;
   return clampInt(mm * scale, min, max);
 }
 
-function encodeCString(exp: EngineExports, value: string | null | undefined,
-                       scratch: number[]): number {
+function encodeCString(
+  exp: EngineExports,
+  value: string | null | undefined,
+  scratch: number[],
+): number {
   if (value === null || value === undefined) return 0;
   const bytes = new TextEncoder().encode(value);
   const ptr = exp.pn_alloc(bytes.length + 1);
@@ -211,23 +217,42 @@ function buildWith(
     dv.setInt32(paramsPtr + P_END_LINE, params.endLine ? 1 : 0, true);
     dv.setInt32(paramsPtr + P_HYBRID, params.hybrid ? 1 : 0, true);
     dv.setInt32(paramsPtr + P_CHECKER, (params.checker ?? DEFAULTS.checker) ? 1 : 0, true);
-    dv.setInt32(paramsPtr + P_CHECKER_MM_X10,
-      mmToFixed(params.checkerMm, 10, DEFAULTS.checkerMm, 1, 5000), true);
+    dv.setInt32(
+      paramsPtr + P_CHECKER_MM_X10,
+      mmToFixed(params.checkerMm, 10, DEFAULTS.checkerMm, 1, 5000),
+      true,
+    );
     dv.setInt32(paramsPtr + P_OUTLINE, (params.outline ?? DEFAULTS.outline) ? 1 : 0, true);
-    dv.setInt32(paramsPtr + P_OUTLINE_MM_X100,
-      mmToFixed(params.outlineMm, 100, DEFAULTS.outlineMm, 0, 5000), true);
-    dv.setInt32(paramsPtr + P_EXPAND,
-      clampInt(params.expand ?? DEFAULTS.expand, 1, 1000000000), true);
-    dv.setInt32(paramsPtr + P_QR_WITH_NUMBER,
-      (params.qrWithNumber ?? DEFAULTS.qrWithNumber) ? 1 : 0, true);
-    dv.setInt32(paramsPtr + P_QR_MODULE_PX,
-      clampInt(params.qrModulePx ?? DEFAULTS.qrModulePx, 0, 8), true);
-    dv.setInt32(paramsPtr + P_LABEL_GAP_MM_X10,
-      mmToFixed(params.labelGapMm, 10, DEFAULTS.labelGapMm, 0, 5000), true);
+    dv.setInt32(
+      paramsPtr + P_OUTLINE_MM_X100,
+      mmToFixed(params.outlineMm, 100, DEFAULTS.outlineMm, 0, 5000),
+      true,
+    );
+    dv.setInt32(
+      paramsPtr + P_EXPAND,
+      clampInt(params.expand ?? DEFAULTS.expand, 1, 1000000000),
+      true,
+    );
+    dv.setInt32(
+      paramsPtr + P_QR_WITH_NUMBER,
+      (params.qrWithNumber ?? DEFAULTS.qrWithNumber) ? 1 : 0,
+      true,
+    );
+    dv.setInt32(
+      paramsPtr + P_QR_MODULE_PX,
+      clampInt(params.qrModulePx ?? DEFAULTS.qrModulePx, 0, 8),
+      true,
+    );
+    dv.setInt32(
+      paramsPtr + P_LABEL_GAP_MM_X10,
+      mmToFixed(params.labelGapMm, 10, DEFAULTS.labelGapMm, 0, 5000),
+      true,
+    );
 
-    const rc = kind === "barcode"
-      ? exp.pn_barcode_build(paramsPtr, wantPbm ? 1 : 0, resultPtr)
-      : exp.pn_label_build(paramsPtr, wantPbm ? 1 : 0, resultPtr);
+    const rc =
+      kind === "barcode"
+        ? exp.pn_barcode_build(paramsPtr, wantPbm ? 1 : 0, resultPtr)
+        : exp.pn_label_build(paramsPtr, wantPbm ? 1 : 0, resultPtr);
     if (rc !== 0) {
       throw new Error(kind === "barcode" ? "pn_barcode_build failed" : "pn_label_build failed");
     }
@@ -267,17 +292,11 @@ function buildWith(
 }
 
 /** Строит этикетку «номер + QR» (или только номер/QR) в TSPL и PBM. */
-export function buildLabel(
-  params: LabelBuildParams,
-  opts?: LabelBuildOptions,
-): LabelBuildResult {
+export function buildLabel(params: LabelBuildParams, opts?: LabelBuildOptions): LabelBuildResult {
   return buildWith("label", params, opts);
 }
 
 /** Строит комбинированную этикетку /print-barcode (2 QR + текст между). */
-export function buildBarcode(
-  params: LabelBuildParams,
-  opts?: LabelBuildOptions,
-): LabelBuildResult {
+export function buildBarcode(params: LabelBuildParams, opts?: LabelBuildOptions): LabelBuildResult {
   return buildWith("barcode", params, opts);
 }

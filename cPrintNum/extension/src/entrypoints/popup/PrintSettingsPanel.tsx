@@ -389,9 +389,7 @@ export default function PrintSettingsPanel() {
         {/* Панель управления службой */}
         <div className="pt-1 border-t border-border/50">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-medium text-muted-foreground">
-              Автозагрузка службы
-            </span>
+            <span className="text-[11px] font-medium text-muted-foreground">Служба Windows</span>
             <span
               className={`text-[10px] font-bold ${
                 serviceInstalled
@@ -423,13 +421,12 @@ export default function PrintSettingsPanel() {
             {serviceBusy
               ? "Подождите…"
               : serviceInstalled
-                ? "Удалить из автозагрузки"
-                : "Установить в автозагрузку"}
+                ? "Удалить службу Windows"
+                : "Установить службу Windows"}
           </Button>
           <p className="text-[10px] text-muted-foreground mt-1 leading-tight">
-            При автозагрузке создаётся задача в Планировщике задач Windows («PrintNum»): служба
-            запускается при включении компьютера (или при входе в систему, если Windows не разрешит
-            запуск при старте). Печать работает без открытого окна приложения.
+            Служба Windows запускается автоматически при загрузке компьютера и работает в фоне без
+            входа в систему. Для установки нужны права администратора (install.ps1 -Service).
           </p>
         </div>
       </div>

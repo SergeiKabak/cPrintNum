@@ -1,7 +1,10 @@
 # Исследование: TSPL-движок в браузере (WebAssembly) + тонкий транспорт
 
 Ветка: `research/wasm-browser-tspl` (эксперимент; **в `main` и релиз не идёт**).
-Статус: в работе. Цель — проверить подход **B** из обсуждения:
+Статус: **эксперимент выполнен и проверен** — гипотезы H1–H6 подтверждены
+(подробные отчёты агентов и QC: `~/work/wasm-reports/`). Ветка смержена с
+актуальным `main` (v2.6.2: нативная служба Windows, TSPL без точки).
+Цель — проверить подход **B** из обсуждения:
 
 > Вся логика этикетки (раскладка, QR, TSPL-байты, превью) считается в браузере
 > (WASM-модуль из того же C-кода). Локальная служба остаётся только
@@ -10,14 +13,14 @@
 
 ## 1. Что проверяем
 
-| Гипотеза | Критерий успеха |
-|---|---|
-| H1: ядро `qr.c` + `canvas.c` + `tspl.c` + раскладка компилируются в WASM без ОС-зависимостей | `clang --target=wasm32 -nostdlib` собирает модуль без импортов (кроме памяти), размер ≤ 150 КБ |
-| H2: байты TSPL из WASM **побитово** совпадают с нативным `--tspl-dump` | 100% совпадение на матрице параметров (см. §5) |
-| H3: WASM-модуль грузится в расширении (Chromium 109+) | `WebAssembly.instantiate` в popup/extension page; нужен `'wasm-unsafe-eval'` в CSP MV3 |
-| H4: тонкий транспорт работает — **сделано** | `POST /print-raw` в `src/main.c`: тело = готовые байты → `transport_send_raw`; в `previewDir` кладётся `.bin`; лимит размера (262144); `running=false` → 503 |
-| H5: генерация файла в расширении | popup: «Скачать .tspl» отдаёт файл, совпадающий с `--tspl-dump`; работает при выключенной службе |
-| H6: нативный сервер не сломан | `test_core`, `smoke_tspl.sh`, `build_*.sh` — зелёные |
+| Гипотеза | Критерий успеха | Результат |
+|---|---|---|
+| H1: ядро `qr.c` + `canvas.c` + `tspl.c` + раскладка компилируются в WASM без ОС-зависимостей | `clang --target=wasm32 -nostdlib` собирает модуль без импортов (кроме памяти), размер ≤ 150 КБ | ✅ 49 134 Б, 0 импортов, 7 экспортов |
+| H2: байты TSPL из WASM **побитово** совпадают с нативным `--tspl-dump` | 100% совпадение на матрице параметров (см. §5) | ✅ 223 кейса, 0 расхождений (TSPL+PBM+dims) |
+| H3: WASM-модуль грузится в расширении (Chromium 109+) | `WebAssembly.instantiate` в popup/extension page; нужен `'wasm-unsafe-eval'` в CSP MV3 | ✅ проверено в Chromium 156 (headless, распакованное расширение) |
+| H4: тонкий транспорт работает — **сделано** | `POST /print-raw` в `src/main.c`: тело = готовые байты → `transport_send_raw`; в `previewDir` кладётся `.bin`; лимит размера (262144); `running=false` → 503 | ✅ + `400 empty`/`400 too large`/`411` без `Content-Length` |
+| H5: генерация файла в расширении | popup: «Скачать .tspl» отдаёт файл, совпадающий с `--tspl-dump`; работает при выключенной службе | ✅ скачанные `.tspl`/`.pbm` == native байт-в-байт |
+| H6: нативный сервер не сломан | `test_core`, `smoke_tspl.sh`, `build_*.sh` — зелёные | ✅ `/print-number`, `/print-barcode` байт-в-байт как в `main` |
 
 ## 2. Архитектура эксперимента
 
@@ -132,7 +135,9 @@ void pn_label_result_free(PnLabelResult *r);
   поля текст/QR, выбор бумаги/шрифта, превью из PBM (canvas), кнопки
   «Скачать .tspl», «Скачать .pbm», «Отправить в службу (/print-raw)».
 - `src/utils/printTransport.ts`: `sendRawTspl(bytes)` (POST /print-raw с
-  таймаутом), `downloadTsplFile(bytes, name)`.
+  таймаутом), `downloadTsplFile(bytes, name)`, `parsePbm`, а также
+  `validateCellText`/`validateQrText` — те же правила, что у `POST /print-number`
+  (сам движок `pn_label_build` формат не валидирует).
 - Ничего не меняем в существующем автопечати/настройках — только добавление.
 
 ## 4. Что НЕ входит в эксперимент
@@ -159,19 +164,24 @@ sh tests/smoke_tspl.sh
 - Бумага: `43*25`, `30*20`, `58*40`, `100*150`;
 - `tsplFont`: `raster`, `7`; `idNum`/`endLine`/`hybrid` true/false;
 - `checker` true/false, `outline` true/false, `expand` 0/500;
-- Некорректный ввод: `''`, `'12345'`, пустой QR, несуществующая бумага → ошибка (−1) и там, и там.
+- Некорректный ввод: несуществующая бумага → ошибка (−1) и там, и там;
+  `''`, `'12345'`, пустой QR — **известный пробел**: движок/CLI формат не
+  проверяют (валидация живёт в HTTP-обработчиках `main.c`), harness проверяет
+  паритет native↔WASM, а исследовательская панель валидирует ввод сама
+  (`validateCellText`/`validateQrText`).
 Для каждого кейса: native `./dist/printnum-linux --tspl-dump text qr out.tspl`
 (или `cli_tspl_dump` c `PN_*`-параметрами) и WASM `buildLabel(params)` →
 `cmp` байтов TSPL и PBM. Ожидание: 0 расхождений.
 
 ### T3. Загрузка модуля (Node = V8, тот же движок, что Chromium)
 ```bash
-node cPrintNum/tests/wasm_load.mjs   # instantiate + 10 вызовов подряд (проверка malloc/free, утечки по росту памяти)
+node cPrintNum/tests/wasm_load.mjs   # instantiate + 50 вызовов (+5 прогрев): память стабилизируется на 4 страницах
 ```
 
 ### T4. Тонкий транспорт (`smoke_tspl.sh` + новые проверки)
 - `POST /print-raw` с валидными байтами → `200 OK`, в `previewDir` появился `.bin`, совпадающий с отправленным;
 - пустое тело → `400 empty`; тело > лимита → `400 too large`;
+- без `Content-Length` → `411 length required` (не усекать молча);
 - `running=false` → `503 stopped`;
 - без `previewDir` и без принтера → `500 print failed` (на stub-транспорте: `200 OK`).
 
@@ -179,7 +189,7 @@ node cPrintNum/tests/wasm_load.mjs   # instantiate + 10 вызовов подр�
 ```bash
 cd cPrintNum/extension
 npm run format:check && npm run compile && npm run build
-node --test tests/engine.test.mjs     # если тест переносим в Node через tsx/компиляцию
+node --test tests/printTransport.test.mjs   # 9 тестов: parsePbm, sendRawTspl, валидация ввода
 ```
 - В `output/chrome-mv3` есть `printnum_engine.wasm` и он указан в манифесте/CSP;
 - ручная проверка (или e2e в Chromium, если он есть в окружении):
@@ -188,9 +198,11 @@ node --test tests/engine.test.mjs     # если тест переносим в 
   «Отправить в службу» → в `previewDir` появился `.bin`, равный скачанному `.tspl`.
 
 ### T6. Ограничения среды тестирования (честно)
-- В этом окружении: Debian ARMv7, `clang 14`/`lld` (ставится), Node 22, Chromium
-  в apt есть (`chromium`), но реального принтера нет — транспорт проверяется
-  только через stub/previewDir; физическая печать — на стороне пользователя.
+- В этом окружении: Debian ARMv7, `clang 14` + `wasm-ld`, Node 22.23,
+  Chromium 156 (headless, e2e расширения выполнен), но реального принтера нет —
+  транспорт проверяется через stub/previewDir; физическая печать — на стороне
+  пользователя. Windows/macOS-сборки и Chrome 109 конкретно не запускались
+  (WASM-генерация от ОС не зависит).
 - Windows 7/10/11 Spooler-транспорт под `/print-raw` тестируется в CI/локально
   владельцем; WASM-генерация от ОС не зависит.
 
@@ -204,3 +216,18 @@ node --test tests/engine.test.mjs     # если тест переносим в 
 | Размер `.wasm` в пакете расширения | ориентир ≤ 150 КБ; WXT/Vite кладёт ассет как есть |
 | Память: malloc без free в WASM | free-list + тест повторных вызовов (T3) |
 | `POST /print-raw` — ещё одна дыра без auth | в эксперименте не выключаем P0-1 из плана; эндпоинт задокументирован как research |
+
+## 7. Итоги и отчёты
+
+| Что | Где |
+|---|---|
+| Отчёты исполнителей (W1 движок, W2 WASM, W3 расширение, W4 `/print-raw`) | `~/work/wasm-reports/w1-engine.md` … `w4-print-raw.md` |
+| Независимая проверка (QC): H1–H6, e2e в Chromium, чек-лист ручной проверки | `~/work/wasm-reports/qc-review.md` |
+| Итоговая сводка | `~/work/wasm-reports/RESULT.md` |
+
+Кратко: движок этикетки теперь один (`src/label.c`), WASM-модуль собирается без
+импортов и даёт байт-в-байт те же TSPL/PBM, что нативный сервер; расширение умеет
+генерировать `.tspl/.pbm` без службы, а служба получила тонкий `POST /print-raw`.
+Известные ограничения: реальный принтер и Windows/macOS-сборки не проверялись,
+`/print-raw` без авторизации (P0-1 вне рамок эксперимента), формат ячейки/QR
+валидируется в HTTP-слое и панели, но не в `pn_label_build`.

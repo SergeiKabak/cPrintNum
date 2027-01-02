@@ -163,3 +163,34 @@ test("downloadTsplFile/downloadPbmFile в Node не падают", () => {
   assert.equal(transport.downloadTsplFile(Uint8Array.of(1), "label.tspl"), false);
   assert.equal(transport.downloadPbmFile(Uint8Array.of(1), "label.pbm"), false);
 });
+
+test("validateCellText: те же правила, что у /print-number", () => {
+  const okCases = [
+    ["163-1", "163-1"],
+    ["12", "12"],
+    ["9999", "9999"],
+    ["-88", "-88"],
+    ["1-22", "1-22"],
+    ["163 1", "1631"], // пробел допустим и вырезается, как в main.c
+    [" 5 - 3 ", "5-3"],
+  ];
+  for (const [raw, clean] of okCases) {
+    assert.deepEqual(transport.validateCellText(raw.trim()), { ok: true, clean });
+  }
+
+  const badCases = ["", "12345", "12345-1", "1-54321", "1-2-3", "abc", "-", "163a", "1--2"];
+  for (const raw of badCases) {
+    const res = transport.validateCellText(raw);
+    assert.equal(res.ok, false, `ожидалась ошибка для «${raw}»`);
+    assert.ok(res.error.length > 0);
+  }
+});
+
+test("validateQrText: пусто → null, не-ASCII отклоняется", () => {
+  assert.deepEqual(transport.validateQrText(""), { ok: true, qr: null });
+  assert.deepEqual(transport.validateQrText("   "), { ok: true, qr: null });
+  assert.deepEqual(transport.validateQrText(" ii19382868529 "), { ok: true, qr: "ii19382868529" });
+  const bad = transport.validateQrText("привет");
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /ASCII/);
+});

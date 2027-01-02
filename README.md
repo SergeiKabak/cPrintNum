@@ -8,7 +8,7 @@
 TSPL — Windows, macOS, Linux) + браузерное расширение для `turbo-pvz.ozon.ru`.
 
 > 📋 **Статус и план работ:** [`cPrintNum/docs/status-and-roadmap.md`](./cPrintNum/docs/status-and-roadmap.md)
-> — что сделано в 2.6.0, что дальше, бэклог и известные проблемы.
+> — что сделано в 2.6.2, что дальше, бэклог и известные проблемы.
 >
 > 📘 **Вся документация проекта — в [`cPrintNum/README.md`](./cPrintNum/README.md).**
 > Это единая база знаний (для людей и ИИ-агентов): карта файлов, контракт API,
@@ -86,7 +86,7 @@ npm run dev                # → output/chrome-mv3
 
 | Файл | Что это |
 |---|---|
-| `install.ps1` | установка одной командой (Windows): скачивает, распаковывает в `%LOCALAPPDATA%\PrintNum`, запускает службу, открывает `chrome://extensions` |
+| `install.ps1` | установка одной командой (Windows): скачивает, распаковывает в `%LOCALAPPDATA%\PrintNum`, запускает службу, открывает `chrome://extensions`. С ключом `-Service` — ставит службу Windows `PrintNum` (автозапуск при загрузке, работает без входа в систему) |
 | `update-extension.ps1` | helper автообновления расширения (вызывается службой по `POST /update/extension`) |
 | `PrintNum-<ver>-windows.zip` | всё в одной папке (Windows GDI): `extension/` + exe + `config.json` + `install.ps1` + `update-extension.ps1` + `README.txt` |
 | `printnum-extension-<ver>.zip` | только расширение, `manifest.json` в корне (Chrome / Edge / Opera) |
@@ -104,7 +104,10 @@ npm run dev                # → output/chrome-mv3
 
 - **Windows 7 SP1 x64 и новее** — GDI/ESC-POS служба (`printnum-win7.exe`) или TSPL
   (`printnum-tspl-<ver>-windows.exe`), Chrome/Edge/Opera 109+, принтер этикеток
-  в системе. Права администратора не нужны.
+  в системе. Для обычного запуска права администратора не нужны. Для установки
+  службы Windows (`install.ps1 -Service` или `printnum-win7.exe --install-service`)
+  нужны права администратора; служба `PrintNum` стартует при загрузке
+  компьютера и работает в фоне без входа пользователя.
 - **macOS 12+** — TSPL-служба (`printnum-tspl-<ver>-macos`; сборка — Xcode CLT,
   clang, IOKit/CoreFoundation/CUPS), то же расширение.
 - **Linux x86_64** — TSPL-служба (`printnum-tspl-<ver>-linux`; сборка — gcc +
@@ -113,11 +116,12 @@ npm run dev                # → output/chrome-mv3
 Матрица платформ (транспорты, автозагрузка, автообновление, превью) — в
 [`cPrintNum/docs/platform-matrix.md`](./cPrintNum/docs/platform-matrix.md).
 
-Автозагрузка службы: `POST /service/install` (Windows — задача Планировщика
-`PrintNum`, macOS — LaunchAgent `com.printnum.service.plist`, Linux — заглушка).
-Автообновление распакованного расширения: кнопка «Обновить автоматически» в popup →
-`POST /update/extension` (Windows GDI — `update-extension.ps1`, macOS/Linux TSPL —
-нативно, Windows TSPL — `501`).
+Автозагрузка службы: `POST /service/install` (Windows — служба Windows (SCM)
+`PrintNum` с автозапуском при загрузке, macOS — LaunchAgent
+`com.printnum.service.plist`, Linux — заглушка). Автообновление распакованного
+расширения: кнопка «Обновить автоматически» в popup → `POST /update/extension`
+(Windows GDI — `update-extension.ps1`, macOS/Linux TSPL — нативно, Windows TSPL —
+`501`).
 
 ### Как выпустить релиз
 

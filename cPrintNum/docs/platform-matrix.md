@@ -29,11 +29,11 @@
 |---|---|---|---|---|
 | HTTP API 127.0.0.1:5000 | ✅ | ✅ | ✅ | ✅ |
 | Печать этикетки ячейки + QR (`/print-number`, `/print-barcode`) | ✅ GDI или RAW ESC/POS | ✅ TSPL | ✅ TSPL | ✅ TSPL |
-| Алиас `POST /print` | ❌ нет | ✅ (`src/main.c:2455`) | ✅ | ✅ |
+| Алиас `POST /print` | ❌ нет | ✅ (`src/main.c:2281`) | ✅ | ✅ |
 | Транспорт до принтера | Драйвер Windows (GDI) / спулер RAW | Спулер RAW (`OpenPrinterA`/`StartDocPrinterA`) или USB-класс Printer через `CreateFileA("\\?\usb#…")` | IOKit USB (класс Printer) + CUPS RAW | libusb-1.0 (класс Printer 7); для доступа без root — udev-правила (`TAG+="uaccess"`) |
 | Список принтеров (`/listPrinters`, `--list-printers`) | ✅ | ✅ | ✅ | ✅ (только класс Printer 7; vendor-specific 0xFF не перечисляются) |
-| Автозагрузка службы (`POST /service/install\|uninstall`) | ✅ Планировщик задач `PrintNum` (`ONSTART`, fallback `ONLOGON`); старый способ — `Startup\PrintNum.cmd` удаляется | ✅ Планировщик задач `PrintNum` | ✅ LaunchAgent `~/Library/LaunchAgents/com.printnum.service.plist` (`RunAtLoad`, после входа пользователя; LaunchDaemon не реализован) | ⚠️ **заглушка**: `{"ok": true}`, ничего не устанавливает (`src/main.c:2669-2670`), `GET /service` → `{"installed": false}` |
-| Автообновление расширения (`POST /update/extension`) | ✅ запускает `scripts/update-extension.ps1` | ❌ `501 not implemented` (`src/main.c:2634-2635`) | ✅ нативно `curl` + `unzip` в папку текущего расширения | ✅ тот же POSIX-путь, что и на macOS |
+| Автозагрузка службы (`POST /service/install\|uninstall`) | ✅ служба Windows (SCM) `PrintNum`, автозапуск при загрузке (`install.ps1 -Service`, `printnum-win7.exe --install-service`); старые задача Планировщика и `Startup\PrintNum.cmd` удаляются | ✅ служба Windows (SCM) `PrintNum` (автозапуск при загрузке) | ✅ LaunchAgent `~/Library/LaunchAgents/com.printnum.service.plist` (`RunAtLoad`, после входа пользователя; LaunchDaemon не реализован) | ⚠️ **заглушка**: `{"ok": true}`, ничего не устанавливает (`src/main.c:2498-2500`), `GET /service` → `{"installed": false}` |
+| Автообновление расширения (`POST /update/extension`) | ✅ запускает `scripts/update-extension.ps1` | ❌ `501 not implemented` (`src/main.c:2469`) | ✅ нативно `curl` + `unzip` в папку текущего расширения | ✅ тот же POSIX-путь, что и на macOS |
 | Проверка обновлений расширения (`latest.json`) | ✅ (`updateCheck.ts`, баннер в popup) | ✅ | ✅ | ✅ |
 | CLI-демо без принтера | `--demo-file`, `--demo-qr`, `--demo-cell-qr`, `--raw-dump`, `--raw-dump-barcode` | `--tspl-dump`, `--pbm`, `--list-printers` | как Windows TSPL | как Windows TSPL |
 | Живой smoke службы | ✅ `./wine-ctl.sh test` (локально, Wine, 27 проверок) | ❌ нет | ⚠️ в CI smoke на macOS не запускается (только юнит-тест ядра; локально `smoke_tspl.sh` работает и на macOS — POSIX sh, stub-транспорт) | ✅ `smoke_tspl.sh` в CI (транспортная заглушка) |

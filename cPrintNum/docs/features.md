@@ -1,7 +1,7 @@
 # PrintNum — фичи и планы
 
 Документ фиксирует функциональность проекта и планы по развитию.
-Текущая стабильная линия — ветка `main` (версия 2.6.0).
+Текущая стабильная линия — ветка `main` (версия 2.6.2).
 
 Смежные документы:
 
@@ -30,7 +30,7 @@
 | Перехват ответов Ozon по декларативным правилам | `ozonRules.ts`, `rules.json` с GitHub Pages |
 | Проверка должников и блокировка выдачи | `debtorWatch`, `giveoutGuard`, локальная база должников |
 | Блокировка приёмки чужих отправлений | `foreignGuard`: `Entity/Find` → `full-info` (`entitySubType=ArticlePosting`) → `destinationPlaceName` |
-| Автозагрузка службы (Windows) | задача Планировщика задач Windows `PrintNum` (`ONSTART`, fallback `ONLOGON`), `POST /service/install` (GDI и TSPL) |
+| Автозагрузка службы (Windows) | нативная служба Windows (SCM) `PrintNum`, автозапуск при загрузке; `install.ps1 -Service`, `printnum-win7.exe --install-service`, `POST /service/install` |
 | Автозагрузка службы (macOS) | LaunchAgent `~/Library/LaunchAgents/com.printnum.service.plist`, `RunAtLoad` (запуск при входе в систему), `POST /service/install` |
 | Автозагрузка службы (Linux) | не реализована: `POST /service/install` — заглушка `{"ok": true}`, `GET /service` → `{"installed": false}` |
 | Автообновление распакованного расширения | `POST /update/extension`: Windows GDI — `scripts/update-extension.ps1`; macOS/Linux — нативно `curl` + `unzip`, замена файлов в папке текущего расширения; Windows TSPL — `501 not implemented`; кнопка «Обновить автоматически» в popup |

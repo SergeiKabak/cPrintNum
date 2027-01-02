@@ -3,7 +3,7 @@
 Документ отвечает на три вопроса: **что уже работает**, **что делаем дальше**,
 **что лежит в бэклоге и почему пока не сделано**.
 
-- Текущая версия: **v2.6.0** (тег `v2.6.0`)
+- Текущая версия: **v2.6.2** (тег `v2.6.2`)
 - В работе: следующий цикл (кандидаты — §2.13)
 - Репозиторий и CI/CD: <https://github.com/SergeiKabak/cPrintNum>
 - Страницы для операторов: <https://sergeikabak.github.io/cPrintNum/>
@@ -28,7 +28,7 @@ Windows GDI/ESC-POS служба (`printnum-win7.c`):
 | ✅ «Номер + QR товара» | режим `qrWithNumber`, QR справа от номера |
 | ✅ Предпросмотр вместо печати | `previewDir` → BMP-файлы, принтер не нужен |
 | ✅ Производительность | общие scratch-буферы, bbox, единый `LabelSurface`, печать одним `BitBlt`, LRU-кэш QR (8 слотов), таймаут `recv` 5 с |
-| ✅ Диагностика | `--demo-cell-qr`, `--raw-dump`, лог службы `%APPDATA%\PrintNum\log.txt` |
+| ✅ Диагностика | `--demo-cell-qr`, `--raw-dump`, лог службы `%APPDATA%\PrintNum\log.txt` (обычный запуск; служба Windows — `%ProgramData%\PrintNum\log.txt`) |
 
 Кроссплатформенный TSPL-движок (`cPrintNum/src/`) и платформы — подробная матрица в [`platform-matrix.md`](./platform-matrix.md):
 
@@ -39,7 +39,7 @@ Windows GDI/ESC-POS служба (`printnum-win7.c`):
 | ✅ Сборки | `build_win.sh` → `dist/printnum-win7.exe`, `build_mac.sh` → `dist/printnum-mac`, `build_linux.sh` → `dist/printnum-linux`; в релизе — `printnum-tspl-<ver>-windows.exe`, `-linux`, `-macos` (macOS-джоба `continue-on-error`) |
 | ✅ CLI и превью | `--tspl-dump`, `--pbm`, `--list-printers`; `previewDir` для TSPL → PBM (для GDI → BMP) |
 | ✅ `features` TSPL | `["shelf-dash","qr-number","qr-module-px","tspl-raw","tspl-font"]` |
-| ✅ Автозагрузка и автообновление | Windows: Планировщик задач `PrintNum` (`ONSTART`, fallback `ONLOGON`), GDI `/update/extension` → `update-extension.ps1`; macOS: LaunchAgent `com.printnum.service.plist` (`RunAtLoad`), `/update/extension` нативно (`curl` + `unzip`); Linux: `/service/install` — заглушка, `/update/extension` — POSIX-путь; Windows TSPL: `/update/extension` → `501` |
+| ✅ Автозагрузка и автообновление | Windows: служба Windows (SCM) `PrintNum` (`SERVICE_AUTO_START`, автозапуск при загрузке; `install.ps1 -Service`, `printnum-win7.exe --install-service`, `POST /service/install`; старые задача Планировщика и `Startup\PrintNum.cmd` удаляются), GDI `/update/extension` → `update-extension.ps1`; macOS: LaunchAgent `com.printnum.service.plist` (`RunAtLoad`), `/update/extension` нативно (`curl` + `unzip`); Linux: `/service/install` — заглушка, `/update/extension` — POSIX-путь; Windows TSPL: `/update/extension` → `501` |
 
 ### 1.2. Расширение (WXT + Preact + TS)
 
@@ -81,13 +81,13 @@ Windows GDI/ESC-POS служба (`printnum-win7.c`):
 | ✅ Self-hosted распространение | `scripts/release.sh`, `install.ps1` (скачивает последний релиз в `%LOCALAPPDATA%\PrintNum`, запускает службу, открывает `chrome://extensions`) |
 | ✅ Материалы для магазинов | `pack:store` (zip с `manifest.json` в корне), `store-logo-300.png`, тексты карточки и «Notes for certification» |
 | ✅ Политика конфиденциальности | `docs/privacy.html` — готова для полей Privacy policy URL |
-| ✅ Отдельный репозиторий | `SergeiKabak/cPrintNum` — самостоятельный (не форк), одна ветка `main`, теги до `v2.6.0` включительно; remote `origin` только туда |
+| ✅ Отдельный репозиторий | `SergeiKabak/cPrintNum` — самостоятельный (не форк), одна ветка `main`, теги до `v2.6.2` включительно; remote `origin` только туда |
 
 ---
 
-## 2. История версий 2.2.x–2.6.0 и текущий цикл
+## 2. История версий 2.2.x–2.6.2 и текущий цикл
 
-Ниже — история выпусков (2.2.0 → 2.6.0) и кандидаты следующего цикла (§2.13).
+Ниже — история выпусков (2.2.0 → 2.6.2) и кандидаты следующего цикла (§2.13).
 Историческая справка: 2.2.0 — блокировка выдачи должнику; 2.2.1 — QR товара из `label`.
 
 ### 2.1. `giveoutGuard` — не дать выдать заказ должнику
@@ -219,6 +219,20 @@ capture-фазе, держит баннер, перепроверяет DOM на
 - [x] правки `foreignGuard`: проверка `Entity/Find` и точный `Entity/full-info` с `entitySubType=ArticlePosting&imageSize=800`;
 - [x] версия в `extension/package.json` поднята до 2.6.0.
 
+### 2.12.1. Версия 2.6.1 — выпущено
+
+- [x] Windows: нативная служба SCM `PrintNum` (автозапуск при загрузке компьютера, без входа в систему) вместо задачи Планировщика задач;
+- [x] `printnum-win7.exe --install-service` / `--uninstall-service`, `POST /service/install|uninstall`, `GET /service`, `install.ps1 -Service` (самоповышение прав);
+- [x] конфиг и лог службы в `%ProgramData%\PrintNum`, обычный запуск остался в `%APPDATA%\PrintNum`;
+- [x] чистка старых способов автозагрузки (`Startup\PrintNum.cmd` и задача `PrintNum`);
+- [x] версия в `extension/package.json` поднята до 2.6.1.
+
+### 2.12.2. Версия 2.6.2 — выпущено
+
+- [x] GDI: в этикетке «номер + QR» убран лимит 63% высоты цифр — однозначные и двузначные номера печатаются крупнее (как в TSPL);
+- [x] TSPL: убрана точка в конце номера (`endLine:false`);
+- [x] версия в `extension/package.json` поднята до 2.6.2.
+
 ### 2.13. Что дальше (кандидаты)
 
 - [ ] блокировка «Провести оплату» по факту долга из Ozon (`allPrepaid:false`
@@ -267,8 +281,8 @@ capture-фазе, держит баннер, перепроверяет DOM на
 
 | Проблема | Статус / что делать |
 |---|---|
-| Linux: `/service/install` — заглушка | возвращает `{"ok": true}`, ничего не устанавливает (`src/main.c:2669-2670`); `GET /service` → `{"installed": false}`; автозагрузку ставить вручную (`systemd --user`, `crontab @reboot`, `.desktop`) |
-| Windows TSPL: `POST /update/extension` | `501 {"error": "not implemented"}` (`src/main.c:2634-2635`); автообновление работает в GDI-службе (`update-extension.ps1`) и на macOS/Linux (POSIX-путь) |
+| Linux: `/service/install` — заглушка | возвращает `{"ok": true}`, ничего не устанавливает (`src/main.c:2498-2500`); `GET /service` → `{"installed": false}` (`src/main.c:2226`); автозагрузку ставить вручную (`systemd --user`, `crontab @reboot`, `.desktop`) |
+| Windows TSPL: `POST /update/extension` | `501 {"error": "not implemented"}` (`src/main.c:2435-2472`, строка 2469); автообновление работает в GDI-службе (`update-extension.ps1`) и на macOS/Linux (POSIX-путь) |
 | На 203 dpi 1 px печатается серым | поэтому минимальная клетка 2 px; не уменьшать |
 | `clientId` 18+ цифр теряет точность в `JSON.parse` | обходим разбором сырого текста ответа |
 | Магазины не могут проверить работу без службы | `Notes for certification` + self-hosted как основной канал |

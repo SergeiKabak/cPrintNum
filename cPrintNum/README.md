@@ -40,7 +40,7 @@ Ozon (turbo-pvz.ozon.ru)
 
 ---
 
-> 📋 Текущий статус и план (2.6.0), бэклог и известные проблемы — в
+> 📋 Текущий статус и план (2.6.2), бэклог и известные проблемы — в
 > [`docs/status-and-roadmap.md`](./docs/status-and-roadmap.md). Матрица платформ —
 > [`docs/platform-matrix.md`](./docs/platform-matrix.md), правила разработки и
 > обязательные проверки — [`docs/development-rules.md`](./docs/development-rules.md).
@@ -248,7 +248,7 @@ extension/
 ├── example_files/           # CSS/JS-ассеты того дампа (в .gitignore)
 ├── node_modules/            # зависимости
 ├── wxt.config.ts            # filterEntrypoints, manifest, outDir, vite (preact alias)
-├── package.json             # v2.6.0, скрипты dev/build/compile/zip
+├── package.json             # v2.6.2, скрипты dev/build/compile/zip
 ├── package-lock.json        # npm (pnpm-lock.yaml удалён — один пакетный менеджер)
 ├── tsconfig.json            # strict, preact jsx, алиасы @ ~ @@ ~~
 ├── tailwind.config.js       # rem→px через postcss-rem-to-px (popup в px)
@@ -268,7 +268,7 @@ extension/
 - Старые пути (`src-printnum/`, `extension/`, `docs/`, `amvera/`, `dist-*`)
   удалены из дерева, но доступны в истории.
 - `.gitignore` родителя игнорирует `*.exe`, `node_modules`, `dist`, `.env`.
-- Текущая версия — **2.6.0** (`extension/package.json`, `docs/latest.json`, тег `v2.6.0`).
+- Текущая версия — **2.6.2** (`extension/package.json`, `docs/latest.json`, тег `v2.6.2`).
 
 ---
 
@@ -402,7 +402,7 @@ PrintNum-<версия>-windows.zip
 | `previewDir` | string | `""` | папка для BMP вместо печати (TSPL-служба — PBM); недоступный путь → `500 preview failed` (до 2.2.7 отвечало `200 OK` молча); для разработки — `cPrintNum/preview` (в `.gitignore`) |
 | `paper` | string | `"43*25"` | размер этикетки в мм, формат `Ш*В` |
 | `idNum` | bool | `false` | показывать «хвост» после дефиса (`163-1` → мелкое `-1`) |
-| `endLine` | bool | `false` | `true` — подчёркивание; `false` — точка в конце |
+| `endLine` | bool | `false` | `true` — подчёркивание; `false` — точка в конце (в TSPL-сборке точка не ставится, только подчёркивание при `true`) |
 | `hybrid` | bool | `false` | гибридный формат: номер ≥ `expand` → крупно вторая часть |
 | `expand` | number | `500` | порог для `hybrid` (минимум 1) |
 | `running` | bool | `true` | глобальный выключатель печати |
@@ -427,8 +427,8 @@ PrintNum-<версия>-windows.zip
 
 Важно:
 
-- Дефолт `checker` в коде обеих служб — `true` (`printnum-win7.c:243`,
-  `src/main.c:480`); `config.json` и `dist/config.json` его повторяют — это
+- Дефолт `checker` в коде обеих служб — `true` (`printnum-win7.c:264`,
+  `src/main.c:492`); `config.json` и `dist/config.json` его повторяют — это
   просто рабочий конфиг сборки.
 - `features` в файл **не пишется**: `cfg_to_json()` (диск) и
   `cfg_to_api_json()` (API) — разные функции.
@@ -448,11 +448,15 @@ PrintNum-<версия>-windows.zip
 
 | Путь | Что |
 |---|---|
-| `%APPDATA%\PrintNum\config.json` | настройки |
-| `%APPDATA%\PrintNum\log.txt` | лог (UTF-8, append): запуск, ошибки печати, bind, конфиг |
-| Планировщик задач Windows: задача `PrintNum` | автозагрузка (создаётся `/service/install`); триггер `ONSTART`, при отказе Windows — `ONLOGON` |
+| `%APPDATA%\PrintNum\config.json` | настройки при обычном запуске |
+| `%APPDATA%\PrintNum\log.txt` | лог обычного запуска (UTF-8, append) |
+| `%ProgramData%\PrintNum\config.json` | настройки службы Windows `PrintNum` |
+| `%ProgramData%\PrintNum\log.txt` | лог службы Windows |
+| Служба Windows `PrintNum` | автозагрузка (SCM, тип запуска «авто»); создаётся `--install-service` / `/service/install` / `install.ps1 -Service` |
+| `%APPDATA%\...\Startup\PrintNum.cmd`, задача `PrintNum` | старые способы автозагрузки: распознаются и удаляются |
 
-Старый `Startup\PrintNum.cmd` больше не создаётся; если он остался от прежней версии, `/service/install` его удаляет.
+Переопределение каталога конфига/лога — переменная `PRINTNUM_CONFIG_DIR`.
+Служба Windows запускается SCM как `"<путь к exe>" --service`.
 
 ### 3.7. API-контракт (полный, проверен на живой службе)
 
@@ -477,10 +481,10 @@ Access-Control-Allow-Headers: Content-Type
 | GET | `/service` | — | `200` `{"installed": true\|false}` | — |
 | POST | `/config` | частичный JSON-объект | `200` полный конфиг + `features` | `400` `{"error": "ожидается JSON-объект"}` |
 | POST | `/print-number` | `{"text":"163-1", "qr":"ii19382868529"}` (`qr` необязателен) | `200` `OK` (text/plain) | `400` `no text` / `not a cell number` / `empty` / `cell digits 1..4` / `non-ascii qr`; `503` `stopped`; `500` `print failed` / `preview failed`. **Только GDI:** дополнительно `503` `no printer` / `printer offline` (проверка статуса принтера; TSPL-служба статус не опрашивает) |
-| POST | `/print` | как `/print-number` | `200` `OK` | только TSPL-служба (`src/main.c:2455`): алиас `/print-number`; GDI-служба → `404` |
+| POST | `/print` | как `/print-number` | `200` `OK` | только TSPL-служба (`src/main.c:2281`): алиас `/print-number`; GDI-служба → `404` |
 | POST | `/print-barcode` | `{"text":"ii19382868529"}` | `200` `OK` | `400` `no text` / `non-ascii`; `503` `stopped` (в GDI также `no printer` / `printer offline`); `500` `print failed` |
-| POST | `/service/install` | `{}` (тело не читается) | `200` `{"ok": true, "path": "..."}` | `500` `{"error":"ошибка установки"}` |
-| POST | `/service/uninstall` | `{}` | `200` `{"ok": true}` | `500` `{"error":"ошибка удаления"}` |
+| POST | `/service/install` | `{}` (тело не читается) | Windows: `200` `{"ok": true}` — регистрирует службу Windows (SCM) `PrintNum` (автозапуск при загрузке); macOS: `200` `{"ok": true, "path": "..."}` — LaunchAgent; Linux: `200` `{"ok": true}` — заглушка | Windows: `500` `{"error": "не удалось установить службу (нужны права администратора)"}`; macOS: `500` `{"error": "ошибка установки"}` |
+| POST | `/service/uninstall` | `{}` (тело не читается) | Windows: `200` `{"ok": true}` — останавливает (если вызван из службы) и удаляет службу `PrintNum`, чистит старые задачу/Startup; macOS: `200` `{"ok": true}`; Linux: `200` `{"ok": true}` — заглушка | Windows: `500` `{"error": "ошибка удаления службы"}`; macOS: `500` `{"error": "ошибка удаления"}` |
 | POST | `/update/extension` | `{"version":"2.6.0","url":"https://github.com/SergeiKabak/cPrintNum/releases/download/v2.6.0/printnum-extension-2.6.0.zip"}` (`url` необязателен) | `200` `{"ok": true, "version": "2.6.0"}` | `400` `bad version` / `bad url`; `500` `{"error":"..."}` |
 | OPTIONS | любой | — | `204`, пустое тело | — |
 | * | неизвестный путь | — | — | `404` `{"error": "not found"}` |
@@ -510,7 +514,7 @@ Access-Control-Allow-Headers: Content-Type
 - Query-строка отбрасывается: `GET /config?x=1` работает как `GET /config`.
 - Лимиты GDI-службы (`printnum-win7.c`): тело ≤ `BODY_MAX` (4096
   wide-символов), буфер запроса 8192 байта, JSON-документ ≤ `JSON_MAX 8192`,
-  путь ≤ 255, `papers` ≤ 16. В TSPL-службе (`src/main.c:67-72`) лимиты выше:
+  путь ≤ 255, `papers` ≤ 16. В TSPL-службе (`src/main.c:68-74`) лимиты выше:
   `JSON_CAP 32768`, `BODY_MAX 8192`, `HEADER_MAX 8192`, `MAX_PAPERS 16`.
 - Авторизации нет: любой локальный процесс может менять конфиг и печатать.
   Сервер слушает только loopback (`INADDR_LOOPBACK`), backlog 8.
@@ -693,10 +697,10 @@ expand` → bold + рокировка (число в `main`, префикс в `
   иначе внизу оставался пустой descent и цифры были мельче, чем можно.
   Подгонка двухшаговая: пропорциональный пересчёт по измеренной высоте,
   затем уточнение.
-- Высота цифр в режиме «номер + QR» ограничена **63% высоты этикетки**
-  (`max_ink_h`, при 43×25 мм это 126 px): однозначный номер не растягивается
-  на всю этикетку. Фактически: `1` и `12` — 125 px, `123` — 84 px,
-  `1234` — 55 px (там ограничение уже по ширине).
+- Высота цифр в режиме «номер + QR» **не ограничивается искусственно** —
+  номер занимает всю доступную высоту этикетки (как в TSPL-сборке).
+  Фактически при 43×25 мм: `1` — 176 px, `12` — 149 px, `123` — 99 px,
+  `1234` — 74 px (для 3–4 цифр ограничение уже по ширине слева от QR).
 - `checker`/`outline` **работают и здесь**: текст рендерится в отдельный
   memory-DC под номер, там заливается шахматкой/обводится и переносится
   на этикетку — QR остаётся целым.
@@ -752,8 +756,10 @@ ESC J n (×N)                протяжка на зазор (labelGapMm)
 
 | Команда | Поведение |
 |---|---|
-| `printnum-win7.exe` (без аргументов) | служба: HTTP-сервер, без окон — **режим по умолчанию** |
-| `printnum-win7.exe --service` | то же явно (флаг для автозагрузки/`CreateProcess`); в лог пишется `Режим: служба (--service)` |
+| `printnum-win7.exe` (без аргументов) | HTTP-сервер: при запуске SCM работает как служба Windows, при ручном запуске — обычный фоновый процесс |
+| `printnum-win7.exe --service` | то же явно (binPath службы Windows `PrintNum`); при ручном запуске — фоновый процесс |
+| `printnum-win7.exe --install-service` | зарегистрировать/обновить службу Windows `PrintNum` (автозапуск) и запустить её; нужны права администратора |
+| `printnum-win7.exe --uninstall-service` | остановить и удалить службу Windows `PrintNum`; нужны права администратора |
 | `printnum-win7.exe --print "163-1"` | разовая печать; та же валидация; код выхода 0/1 |
 | `set PRINTNUM_DRY_RUN=1` + `--print` | ничего не печатает, сразу `return 0` |
 | `printnum-win7.exe --demo-file "45" label.bmp` | рендер обычной этикетки в BMP (344×200, 43×25 мм @203 dpi), без принтера |
@@ -767,9 +773,10 @@ ESC J n (×N)                протяжка на зазор (labelGapMm)
 `draw_label`, `draw_qr_label_core`), поэтому это честный предпросмотр.
 Формат BMP — 8-bit grayscale, top-down, единственный поддерживаемый.
 
-Служба: `run_server()` блокирующий, `accept` в бесконечном цикле; ошибки
-bind/listen/WSAStartup пишутся в лог и завершают процесс. `SO_REUSEADDR`
-включён, чтобы перезапуск был мгновенным.
+Сервер: `run_server()` с `select`-ожиданием 250 мс на Windows, чтобы
+обрабатывать STOP/SHUTDOWN службы; ошибки bind/listen/WSAStartup пишутся
+в лог и завершают процесс. `SO_REUSEADDR` включён, чтобы перезапуск был
+мгновенным.
 
 ### 3.15. Ограничения сервера (важно для планирования правок)
 
@@ -826,8 +833,8 @@ bind/listen/WSAStartup пишутся в лог и завершают проце
 `/print-number` (и алиас `/print`), `/print-barcode`, `/service/install|uninstall`,
 `/update/extension`; `OPTIONS` → `204`. В `GET /config` и ответах `POST /config`
 есть `features: ["shelf-dash","qr-number","qr-module-px","tspl-raw","tspl-font"]`
-(`src/main.c:628-629`). Лимиты выше GDI-службы: `JSON_CAP 32768`,
-`BODY_MAX 8192`, `HEADER_MAX 8192`, `MAX_PAPERS 16` (`src/main.c:67-72`).
+(`src/main.c:640-641`). Лимиты выше GDI-службы: `JSON_CAP 32768`,
+`BODY_MAX 8192`, `HEADER_MAX 8192`, `MAX_PAPERS 16` (`src/main.c:68-74`).
 `previewDir` сохраняет предпросмотр в PBM (`label_<текст>_<тики>.pbm`).
 `POST /print-barcode` повторяет прежний макет `draw_qr_label_core`: два
 одинаковых QR слева и справа, между ними текст в две строки (последние 4
@@ -839,6 +846,9 @@ bind/listen/WSAStartup пишутся в лог и завершают проце
 `TEXT x,y,"7",0,xmul,ymul,"164-10"` после BITMAP; множители подбираются
 целыми под свободную область). В `features` это отражено как `tspl-font`;
 в popup `tsplFont` не редактируется — задаётся через конфиг/`POST /config`.
+В TSPL-сборке точка в конце номера не добавляется (`endLine:false` —
+без точки и без подчёркивания), а растровый кегль занимает всю доступную
+высоту области — без ограничения 63%, как в GDI.
 `previewDir` (PBM) при нативном шрифте показывает только растр QR — текст
 рисует прошивка принтера; для визуального превью OCR-B можно использовать
 внешний рендер шрифта.
@@ -881,11 +891,11 @@ sh tests/smoke_tspl.sh
 
 **Автозагрузка и обновление:**
 
-- Windows: `POST /service/install` создаёт задачу Планировщика задач `PrintNum` (`ONSTART`, fallback `ONLOGON`; `src/main.c:2723-2770`);
-- macOS: `POST /service/install` создаёт LaunchAgent `~/Library/LaunchAgents/com.printnum.service.plist` (`RunAtLoad`, запуск только после входа пользователя; LaunchDaemon не реализован) (`src/main.c:2292-2355`);
-- Linux: `/service/install` — **заглушка** `200 {"ok": true}`, ничего не ставит; `GET /service` → `{"installed": false}`; `/service/uninstall` → `200 {"ok": true}` (`src/main.c:2420-2431, 2639-2673, 2674-2688`);
-- `GET /service` проверяет наличие задачи/plist, `POST /service/uninstall` удаляет;
-- `POST /update/extension`: на macOS и Linux — нативно (`/usr/bin/curl` + `/usr/bin/unzip`, атомарная замена папки расширения с backup/rollback); на Windows TSPL-сборке — `501 {"error": "not implemented"}` (`src/main.c:2601-2638`) — там работает GDI-служба с `update-extension.ps1`.
+- Windows: `POST /service/install` регистрирует службу Windows (SCM) `PrintNum` (`SERVICE_AUTO_START`, автозапуск при загрузке; `install.ps1 -Service`, `printnum-win7.exe --install-service`; `src/main.c:1037-1094`);
+- macOS: `POST /service/install` создаёт LaunchAgent `~/Library/LaunchAgents/com.printnum.service.plist` (`RunAtLoad`, запуск только после входа пользователя; LaunchDaemon не реализован) (`src/main.c:2106-2137`);
+- Linux: `/service/install` — **заглушка** `200 {"ok": true}`, ничего не ставит; `GET /service` → `{"installed": false}`; `/service/uninstall` → `200 {"ok": true}` (`src/main.c:2498-2500, 2520-2521, 2226`);
+- `GET /service` проверяет наличие службы/plist (`src/main.c:2216-2229`), `POST /service/uninstall` удаляет (`src/main.c:2503-2524`); старые задача Планировщика и `Startup\PrintNum.cmd` вычищаются (`src/main.c:1004-1011`);
+- `POST /update/extension`: на macOS и Linux — нативно (`/usr/bin/curl` + `/usr/bin/unzip`, атомарная замена папки расширения с backup/rollback; `src/main.c:1949-2079`); на Windows TSPL-сборке — `501 {"error": "not implemented"}` (`src/main.c:2435-2472`, строка 2469) — там работает GDI-служба с `update-extension.ps1`.
 
 **Ограничения:**
 - TSPL-поток проверен юнит-тестом ядра, PBM-предпросмотром и smoke с
@@ -981,7 +991,7 @@ cat /tmp/label.tspl   # должно быть: SIZE 43 mm, 25 mm / GAP 3 mm, 0 m
 
 ### 4.1. Стек и версии
 
-`package.json` → `name: printnum`, `version: 2.6.0`, `type: module`.
+`package.json` → `name: printnum`, `version: 2.6.2`, `type: module`.
 
 | Компонент | Технология |
 |---|---|
@@ -2144,7 +2154,8 @@ QR-этикетка декодируется `zbarimg` в исходное зн�
 - **`PRINTNUM_PORT`, `.env`, `--dry-run`, `--tui`, `--service-status`,
   `--install-autostart`** — возможности Rust-версии. В C-сборке их **нет**:
   порт фиксирован, dry-run только через `PRINTNUM_DRY_RUN` для CLI,
-  автозагрузка ставится через API `POST /service/install`.
+  автозагрузка — служба Windows `PrintNum` (`--install-service` /
+  `POST /service/install` / `install.ps1 -Service`).
 - **Code128 удалён**: `/print-barcode` печатает комбинированную QR-этикетку.
   Поля `moduleMm`/`heightMm` игнорируются.
 - **`docs/*`** (`first-run.md`, `emulation-testing.md`, `native-messaging.md`,

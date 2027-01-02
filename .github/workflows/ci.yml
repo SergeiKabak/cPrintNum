@@ -230,7 +230,7 @@ jobs:
       - name: Юнит-тест ядра (без транспорта)
         working-directory: cPrintNum
         run: |
-          gcc -O2 -Wall -Wextra -Werror -Isrc src/qr.c src/canvas.c src/tspl.c tests/test_core.c -o /tmp/test_core
+          gcc -O2 -Wall -Wextra -Werror -Isrc src/qr.c src/canvas.c src/tspl.c src/label.c tests/test_core.c -o /tmp/test_core
           /tmp/test_core
 
       - name: Smoke TSPL (CLI + HTTP)
@@ -277,7 +277,7 @@ jobs:
       - name: Юнит-тест ядра (без транспорта)
         working-directory: cPrintNum
         run: |
-          clang -O2 -Wall -Wextra -Isrc src/qr.c src/canvas.c src/tspl.c tests/test_core.c -o /tmp/test_core
+          clang -O2 -Wall -Wextra -Isrc src/qr.c src/canvas.c src/tspl.c src/label.c tests/test_core.c -o /tmp/test_core
           /tmp/test_core
 
   # ---------------------------------------------------------------------------

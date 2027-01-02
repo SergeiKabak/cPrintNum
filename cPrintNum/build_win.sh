@@ -25,6 +25,6 @@ echo "=== Сборка PrintNum TSPL (Windows, MinGW) ==="
 "$CC" -O2 -Wall -Wextra \
     src/main.c src/qr.c src/canvas.c src/tspl.c src/label.c src/transport_win.c \
     -o dist/printnum-win7.exe \
-    -lws2_32 -lsetupapi -lwinspool
+    -lws2_32 -lsetupapi -lwinspool -ladvapi32
 
 echo "OK: dist/printnum-win7.exe"

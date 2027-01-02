@@ -18,6 +18,8 @@ import {
   downloadTsplFile,
   parsePbm,
   sendRawTspl,
+  validateCellText,
+  validateQrText,
   type PbmImage,
 } from "@/utils/printTransport";
 
@@ -112,7 +114,23 @@ export default function WasmPanel() {
   const generate = async () => {
     const trimmed = text.trim();
     if (!trimmed) {
+      setResult(null);
       setStatus({ kind: "err", msg: "Введите текст ячейки" });
+      return;
+    }
+
+    // Формат ввода проверяем теми же правилами, что и служба (`/print-number`):
+    // движок раскладки формат не валидирует.
+    const cell = validateCellText(trimmed);
+    if (!cell.ok) {
+      setResult(null);
+      setStatus({ kind: "err", msg: cell.error });
+      return;
+    }
+    const qrCheck = validateQrText(qr);
+    if (!qrCheck.ok) {
+      setResult(null);
+      setStatus({ kind: "err", msg: qrCheck.error });
       return;
     }
 
@@ -127,8 +145,8 @@ export default function WasmPanel() {
       const built = engine.buildLabel(
         {
           paper,
-          text: trimmed,
-          qr: qr.trim() || null,
+          text: cell.clean,
+          qr: qrCheck.qr,
           qrWithNumber,
           checker,
           outline,
